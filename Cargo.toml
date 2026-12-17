@@ -11,6 +11,8 @@ local-ip-address = "0.6"
 rand = "0.8"
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+keyring = { version = "3", features = ["windows-native", "apple-native"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 snow = "0.9"
 tempfile = "3"

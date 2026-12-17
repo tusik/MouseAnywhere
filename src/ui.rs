@@ -1,10 +1,11 @@
 use crate::{
-    router::LOCAL,
-    session::{Command, Config, Options, Session, View, PORT},
+    router::{Cell, Direction, EdgeRange, EdgeRules, ScreenEdge, LOCAL},
+    session::{Command, Config, DeviceView, Session, View, PORT},
+    settings::{self, Credential, Preferences, SharedPositions},
     transfer::readable_size,
     wire::Id,
 };
-use eframe::egui::{self, *};
+use eframe::egui::*;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::{Duration, Instant},
@@ -20,17 +21,17 @@ const WHITE: Color32 = Color32::WHITE;
 const RED: Color32 = Color32::from_rgb(172, 50, 40);
 
 pub struct App {
-    host: bool,
-    name: String,
-    ip: String,
+    prefs: Preferences,
+    saved: Option<Preferences>,
+    positions: SharedPositions,
+    path: Option<std::path::PathBuf>,
+    last_save: Instant,
+    save_error: Option<String>,
     addresses: Vec<String>,
-    addr: String,
-    key: String,
-    code: String,
+    key: Credential,
+    code: Credential,
     show_key: bool,
     session: Option<Session>,
-    options: Options,
-    selected: Id,
     error: String,
     copied: Option<Instant>,
     #[cfg(target_os = "macos")]
@@ -164,18 +165,103 @@ fn cursor(p: &Painter, at: Pos2, scale: f32, color: Color32) {
     }
 }
 
+fn mark_edge(p: &Painter, rect: Rect, dir: Direction, range: EdgeRange) {
+    let (a, b) = match dir {
+        Direction::Left => (rect.left_top(), rect.left_bottom()),
+        Direction::Right => (rect.right_top(), rect.right_bottom()),
+        Direction::Up => (rect.left_top(), rect.right_top()),
+        Direction::Down => (rect.left_bottom(), rect.right_bottom()),
+    };
+    let point = |percent: u8| a + (b - a) * (f32::from(percent) / 100.);
+    p.line_segment(
+        [point(range.start), point(range.end)],
+        Stroke::new(4.0f32, Color32::from_rgb(0, 178, 144)),
+    );
+}
+
+fn side_name(side: Direction) -> &'static str {
+    match side {
+        Direction::Left => "左边",
+        Direction::Right => "右边",
+        Direction::Up => "上边",
+        Direction::Down => "下边",
+    }
+}
+
+fn short_label(s: &str, limit: usize) -> String {
+    let mut label: String = s.chars().take(limit).collect();
+    if label.len() < s.len() {
+        label.push('…');
+    }
+    label
+}
+
+fn side_picker(ui: &mut Ui, key: &str, side: &mut Direction) -> bool {
+    let old = *side;
+    ComboBox::from_id_salt(key)
+        .width(74.)
+        .selected_text(side_name(old))
+        .show_ui(ui, |ui| {
+            for d in Direction::ALL {
+                ui.selectable_value(side, d, side_name(d));
+            }
+        });
+    old != *side
+}
+
+// A temporary fallback while the preferred computer is offline must not
+// replace the user's selection when devices connect in a different order.
+fn device_picker<'a>(
+    ui: &mut Ui,
+    key: &str,
+    peers: &'a [DeviceView],
+    preferred: &mut String,
+    exclude: Id,
+    width: f32,
+) -> &'a DeviceView {
+    let choices = peers.iter().filter(|p| p.id != exclude);
+    let mut current = choices
+        .clone()
+        .find(|p| p.identity == *preferred)
+        .or_else(|| choices.clone().next())
+        .unwrap();
+    let label = |p: &'a DeviceView| {
+        if p.id == LOCAL {
+            "本机"
+        } else {
+            p.name.as_str()
+        }
+    };
+    ComboBox::from_id_salt(key)
+        .width(width)
+        .selected_text(label(current).chars().take(8).collect::<String>())
+        .show_ui(ui, |ui| {
+            for peer in choices {
+                if ui
+                    .selectable_label(current.id == peer.id, label(peer))
+                    .clicked()
+                {
+                    preferred.clone_from(&peer.identity);
+                    current = peer;
+                }
+            }
+        });
+    current
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup(&cc.egui_ctx);
-        let name = std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .unwrap_or_else(|_| {
-                if cfg!(windows) {
-                    "Windows PC".into()
-                } else {
-                    "Mac".into()
-                }
-            });
+        let loaded =
+            settings::path().and_then(|path| Preferences::load(&path).map(|prefs| (path, prefs)));
+        let (path, mut prefs, save_error) = match loaded {
+            Ok((path, prefs)) => (Some(path), prefs, None),
+            Err(e) => (
+                None,
+                Preferences::default(),
+                Some(format!("无法读取设置，本次使用默认值并保留原文件。{e}")),
+            ),
+        };
         let mut addresses: Vec<_> = local_ip_address::list_afinet_netifas()
             .unwrap_or_default()
             .into_iter()
@@ -188,31 +274,52 @@ impl App {
         addresses.sort_by_key(|ip| (!ip.is_private(), Some(IpAddr::V4(*ip)) != default, *ip));
         addresses.dedup();
         let addresses: Vec<_> = addresses.into_iter().map(|ip| ip.to_string()).collect();
-        Self {
-            host: true,
-            name: name.chars().take(24).collect(),
-            ip: addresses
+        if !addresses.contains(&prefs.ip) {
+            prefs.ip = addresses
                 .first()
                 .cloned()
-                .unwrap_or_else(|| "请查看本机 IPv4".into()),
+                .unwrap_or_else(|| "请查看本机 IPv4".into());
+        }
+        let mut app = Self {
+            path,
+            save_error,
+            positions: std::sync::Arc::new(std::sync::Mutex::new(prefs.positions.clone())),
+            prefs,
+            saved: None,
+            last_save: Instant::now(),
             addresses,
-            addr: String::new(),
-            key: hex::encode(rand::random::<[u8; 32]>()),
-            code: String::new(),
+            key: Credential::load(true),
+            code: Credential::load(false),
             show_key: false,
             session: None,
-            options: Options {
-                edge: true,
-                hotkeys: true,
-                adapt_shortcuts: true,
-                clipboard: false,
-                file_clipboard: false,
-            },
-            selected: LOCAL,
             error: String::new(),
             copied: None,
             #[cfg(target_os = "macos")]
             access: None,
+        };
+        app.save_settings();
+        app
+    }
+    fn save_settings(&mut self) {
+        self.last_save = Instant::now();
+        self.key.save();
+        self.code.save();
+        let Some(path) = &self.path else { return };
+        {
+            let positions = self.positions.lock().unwrap();
+            if *positions != self.prefs.positions {
+                self.prefs.positions.clone_from(&positions);
+            }
+        }
+        if self.saved.as_ref() == Some(&self.prefs) {
+            return;
+        }
+        match self.prefs.save(path) {
+            Ok(()) => {
+                self.saved = Some(self.prefs.clone());
+                self.save_error = None;
+            }
+            Err(e) => self.save_error = Some(format!("设置未保存。{e}")),
         }
     }
     fn start(&mut self) -> Result<(), String> {
@@ -221,31 +328,35 @@ impl App {
         {
             self.access = None;
         }
-        let name = self.name.trim().to_owned();
+        let name = self.prefs.name.trim().to_owned();
         if name.is_empty() || name.chars().any(char::is_control) {
             return Err("请输入电脑名称".into());
         }
-        let (host, key) = if self.host {
-            (None, hex::decode(&self.key).unwrap().try_into().unwrap())
+        let (host, key) = if self.prefs.host {
+            (
+                None,
+                settings::parse_key(&self.key.value).ok_or("本机密钥无效")?,
+            )
         } else {
             let addr = self
+                .prefs
                 .addr
                 .trim()
                 .parse::<Ipv4Addr>()
                 .map_err(|_| "请输入主控机 IPv4 地址")?;
-            let key = hex::decode(self.code.trim())
-                .ok()
-                .and_then(|v| v.try_into().ok())
-                .ok_or("请输入 64 位配对密钥")?;
+            let key = settings::parse_key(&self.code.value).ok_or("请输入 64 位配对密钥")?;
             (Some(SocketAddr::new(IpAddr::V4(addr), PORT)), key)
         };
+        self.save_settings();
         self.session = Some(Session::launch(Config {
+            edges: self.prefs.edges.clone(),
+            device: self.prefs.device,
+            positions: self.positions.clone(),
             name,
             key,
             host,
-            options: self.options,
+            options: self.prefs.options,
         }));
-        self.selected = LOCAL;
         Ok(())
     }
     fn send(&self, c: Command) {
@@ -279,145 +390,348 @@ impl App {
         });
     }
 
-    fn layout(&self, ui: &mut Ui, view: &View, running: bool) {
+    fn layout(&mut self, ui: &mut Ui, view: &View, running: bool) {
         card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            let editable = running && self.prefs.host && view.peers.len() >= 2;
             ui.horizontal(|ui| {
-                title(ui, "屏幕排列");
+                title(
+                    ui,
+                    if self.prefs.host {
+                        "屏幕排列"
+                    } else {
+                        "连接示意"
+                    },
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if editable && ui.small_button("恢复横排").clicked() {
+                        self.send(Command::ResetLayout);
+                    }
                     note(
                         ui,
-                        if self.host {
-                            "鼠标移到左右边缘，键盘跟随切换"
+                        if editable && !self.prefs.options.edge {
+                            "屏幕边缘切换已关闭"
+                        } else if editable {
+                            "绿色线段表示鼠标可穿过的区域"
+                        } else if self.prefs.host {
+                            "连接后可为每条边指定目标电脑"
                         } else {
-                            "连接后，主控机可以操作本机键鼠"
+                            "电脑方位由主控机设置"
                         },
                     );
                 });
             });
             let demo = view.peers.len() < 2;
-            let mut devices: Vec<_> = view
-                .peers
-                .iter()
-                .map(|(id, n, _)| (*id, n.clone()))
-                .collect();
-            if demo {
-                devices = vec![
-                    (LOCAL, self.name.clone()),
-                    (
-                        1,
-                        if self.host {
-                            "等待加入".into()
-                        } else {
-                            "主控机".into()
-                        },
-                    ),
-                ];
-                if !self.host {
-                    devices.reverse();
-                }
+            let devices: Vec<_> = if demo {
+                vec![
+                    (LOCAL, self.prefs.name.as_str(), (0, 0)),
+                    if self.prefs.host {
+                        (
+                            1,
+                            "等待加入",
+                            self.prefs.options.default_side.adjacent((0, 0)),
+                        )
+                    } else {
+                        (1, "主控机", (-1, 0))
+                    },
+                ]
+            } else {
+                view.peers
+                    .iter()
+                    .map(|p| (p.id, p.name.as_str(), p.cell))
+                    .collect()
+            };
+            let (mut left, mut top) = devices[0].2;
+            let (mut right, mut bottom) = devices[0].2;
+            for &(_, _, (x, y)) in &devices {
+                left = left.min(x);
+                top = top.min(y);
+                right = right.max(x);
+                bottom = bottom.max(y);
             }
+            let cols = (right - left + 1) as f32;
+            let rows = (bottom - top + 1) as f32;
             let width = ui.available_width();
-            ScrollArea::horizontal().id_salt("displays").show(ui, |ui| {
-                let count = devices.len();
-                let pitch = (width / count as f32).clamp(170., 245.);
-                let (r, _) = ui.allocate_exact_size(
-                    vec2(width.max(count as f32 * pitch), 148.),
-                    Sense::hover(),
-                );
-                let p = ui.painter();
-                let first = r.center().x - (count - 1) as f32 * pitch / 2.;
-                let y = r.top() + 50.;
-                p.line_segment(
-                    [pos2(first, y), pos2(first + (count - 1) as f32 * pitch, y)],
-                    Stroke::new(1.5f32, LINE),
-                );
-                for (i, (id, name)) in devices.iter().enumerate() {
-                    let x = first + i as f32 * pitch;
-                    let active = if demo {
-                        *id == LOCAL
-                    } else {
-                        *id == view.active
+            let pitch = vec2((width / cols).clamp(162., 230.), 94.);
+            ScrollArea::both()
+                .id_salt("displays")
+                .max_height(290.)
+                .show(ui, |ui| {
+                    let size = vec2(width.max(cols * pitch.x), (rows * pitch.y).max(112.));
+                    let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+                    let center = |(x, y): Cell| {
+                        r.center()
+                            + vec2(
+                                ((x - left) as f32 - (cols - 1.) * 0.5) * pitch.x,
+                                ((y - top) as f32 - (rows - 1.) * 0.5) * pitch.y - 4.,
+                            )
                     };
-                    let rect = Rect::from_center_size(pos2(x, y), vec2(140., 84.));
-                    let color = if active {
-                        TEAL
-                    } else {
-                        Color32::from_rgb(140, 162, 174)
-                    };
-                    p.rect_filled(rect, 8, if active { PALE } else { BG });
-                    p.rect_stroke(rect, 8, Stroke::new(2.0f32, color), StrokeKind::Inside);
-                    p.line_segment(
-                        [pos2(x, y + 42.), pos2(x, y + 49.)],
-                        Stroke::new(3.0f32, color),
-                    );
-                    p.line_segment(
-                        [pos2(x - 16., y + 49.), pos2(x + 16., y + 49.)],
-                        Stroke::new(3.0f32, color),
-                    );
-                    if active {
-                        cursor(p, pos2(x - 10., y - 13.), 1.24, TEAL);
-                    } else {
-                        p.text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            if demo { "+" } else { "•••" },
-                            FontId::proportional(23.),
-                            MUTED,
-                        );
-                    }
-                    let mut label: String = name.chars().take(13).collect();
-                    if label.len() < name.len() {
-                        label.push('…');
-                    }
-                    p.text(
-                        pos2(x, y + 68.),
-                        Align2::CENTER_CENTER,
-                        label,
-                        FontId::proportional(14.),
-                        INK,
-                    );
-                    let subtitle = if *id == LOCAL {
-                        "本机"
-                    } else if demo {
-                        "尚未连接"
-                    } else if self.host {
-                        "接收机"
-                    } else {
-                        "主控机"
-                    };
-                    p.text(
-                        pos2(x, y + 88.),
-                        Align2::CENTER_CENTER,
-                        subtitle,
-                        FontId::proportional(12.),
-                        color,
-                    );
-                    if running && self.host && !demo {
-                        for dir in [-1, 1] {
-                            if (0..count as i32).contains(&(i as i32 + dir)) {
-                                let area = Rect::from_center_size(
-                                    pos2(x + dir as f32 * 52., y),
-                                    vec2(25., 32.),
+                    let p = ui.painter();
+                    for &(id, _, cell) in &devices {
+                        for dir in [Direction::Right, Direction::Down] {
+                            let next = dir.adjacent(cell);
+                            if devices.iter().any(|d| {
+                                d.2 == next
+                                    && (!editable
+                                        || view.routes.contains(&(id, dir, d.0, dir.opposite())))
+                            }) {
+                                p.line_segment(
+                                    [center(cell), center(next)],
+                                    Stroke::new(2.0f32, LINE),
                                 );
-                                let res = ui
-                                    .interact(area, IdForUi::new(("swap", id, dir)), Sense::click())
-                                    .on_hover_text("调整位置");
-                                p.text(
-                                    area.center(),
-                                    Align2::CENTER_CENTER,
-                                    if dir < 0 { "‹" } else { "›" },
-                                    FontId::proportional(24.),
-                                    if res.hovered() { INK } else { TEAL },
-                                );
-                                if res.clicked() {
-                                    self.send(Command::Reorder(*id, dir));
-                                }
                             }
                         }
                     }
+                    for &(id, name, cell) in &devices {
+                        let active = id == view.active;
+                        let at = center(cell);
+                        let rect = Rect::from_center_size(at, vec2(142., 68.));
+                        let color = if active {
+                            TEAL
+                        } else {
+                            Color32::from_rgb(140, 162, 174)
+                        };
+                        p.rect_filled(rect, 8, if active { PALE } else { BG });
+                        p.rect_stroke(rect, 8, Stroke::new(2.0f32, color), StrokeKind::Inside);
+                        let foot = rect.center_bottom() + vec2(0., 6.);
+                        p.line_segment([rect.center_bottom(), foot], Stroke::new(3.0f32, color));
+                        p.line_segment(
+                            [foot - vec2(14., 0.), foot + vec2(14., 0.)],
+                            Stroke::new(3.0f32, color),
+                        );
+                        let subtitle = if id == LOCAL {
+                            "本机"
+                        } else if demo {
+                            "尚未连接"
+                        } else if self.prefs.host {
+                            "接收机"
+                        } else {
+                            "主控机"
+                        };
+                        p.text(
+                            at - vec2(0., 11.),
+                            Align2::CENTER_CENTER,
+                            short_label(name, 8),
+                            FontId::proportional(14.),
+                            INK,
+                        );
+                        p.text(
+                            at + vec2(0., 12.),
+                            Align2::CENTER_CENTER,
+                            subtitle,
+                            FontId::proportional(12.),
+                            if active { TEAL } else { MUTED },
+                        );
+                        if active {
+                            cursor(p, at + vec2(38., 5.), 0.76, TEAL);
+                        }
+                        if editable && self.prefs.options.edge {
+                            for dir in Direction::ALL {
+                                if view.routes.iter().any(|r| r.0 == id && r.1 == dir) {
+                                    mark_edge(p, rect, dir, self.prefs.options.edge_range);
+                                }
+                            }
+                        }
+                        if editable
+                            && id != LOCAL
+                            && ui
+                                .interact(rect, ui.id().with(("display", id)), Sense::click())
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(format!("设置「{name}」的方位"))
+                                .clicked()
+                        {
+                            let peer = view.peers.iter().find(|p| p.id == id).unwrap();
+                            self.prefs.moving.clone_from(&peer.identity);
+                        }
+                    }
+                });
+            if editable {
+                self.placement_controls(ui, view);
+            }
+            if self.prefs.host {
+                self.edge_controls(ui, view);
+            }
+            if let Some(name) = &view.unreachable {
+                ui.colored_label(
+                    RED,
+                    format!("鼠标无法从本机移到「{name}」。请检查穿屏边缘或调整屏幕排列。"),
+                );
+            }
+        });
+    }
+
+    fn edge_controls(&mut self, ui: &mut Ui, view: &View) {
+        for peer in view.peers.iter().filter(|p| p.id != LOCAL) {
+            if self.prefs.device_names.get(&peer.identity) != Some(&peer.name) {
+                self.prefs
+                    .device_names
+                    .insert(peer.identity.clone(), peer.name.clone());
+            }
+        }
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            title(ui, "穿屏边缘");
+            ui.label("新电脑默认在本机");
+            if side_picker(ui, "new_side", &mut self.prefs.options.default_side) {
+                self.send(Command::Update(self.prefs.options));
+            }
+            note(ui, "仅用于首次连接，已配对电脑沿用上次设置");
+        });
+        if self.prefs.device_names.is_empty() {
+            return;
+        }
+        let mut names = vec![(String::new(), "本机".to_owned())];
+        for (index, (key, name)) in self.prefs.device_names.iter().enumerate() {
+            let online = view.peers.iter().any(|p| p.identity == *key);
+            let mut label = name.clone();
+            if self
+                .prefs
+                .device_names
+                .values()
+                .filter(|n| *n == name)
+                .count()
+                > 1
+            {
+                label = format!("{} · {label}", index + 1);
+            }
+            if !online {
+                label = format!("离线 · {label}");
+            }
+            names.push((key.clone(), label));
+        }
+        let label = |key: &str| {
+            names
+                .iter()
+                .find(|(k, _)| k == key)
+                .map_or("未知电脑", |(_, n)| n.as_str())
+        };
+        let previous = self.prefs.edges.clone();
+        let rules = &mut self.prefs.edges;
+        let source = &mut self.prefs.edge_source;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("从");
+            ComboBox::from_id_salt("edge_source")
+                .width(145.)
+                .selected_text(short_label(label(source), 10))
+                .show_ui(ui, |ui| {
+                    for (key, name) in &names {
+                        ui.selectable_value(source, key.clone(), name);
+                    }
+                });
+            ui.label("移出");
+            note(ui, "指定目标和进入边后可原路返回，优先于屏幕排列");
+            if ui.small_button("全部按排列").clicked() {
+                *rules = EdgeRules::default();
+            }
+        });
+        let source_id = view
+            .peers
+            .iter()
+            .find(|p| p.identity == *source)
+            .map(|p| p.id);
+        ui.columns(2, |cols| {
+            for (i, side) in Direction::ALL.into_iter().enumerate() {
+                let edge = ScreenEdge {
+                    device: source.clone(),
+                    side,
+                };
+                let automatic = view
+                    .routes
+                    .iter()
+                    .find(|r| Some(r.0) == source_id && r.1 == side)
+                    .and_then(|r| view.peers.iter().find(|p| p.id == r.2))
+                    .map(|p| ScreenEdge {
+                        device: p.identity.clone(),
+                        side: side.opposite(),
+                    });
+                let paired = rules.paired(source, side).cloned();
+                let disabled = rules.disabled(source, side);
+                let title = if let Some(target) = &paired {
+                    label(&target.device).to_owned()
+                } else if disabled {
+                    "不切换".to_owned()
+                } else if let Some(target) = &automatic {
+                    format!("自动 · {}", label(&target.device))
+                } else {
+                    "按排列".to_owned()
+                };
+                cols[i % 2].push_id(side as u8, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(side_name(side));
+                        ComboBox::from_id_salt("target_edge")
+                            .width(142.)
+                            .selected_text(short_label(&title, 8))
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(!disabled && paired.is_none(), "按排列")
+                                    .clicked()
+                                {
+                                    rules.clear(&edge);
+                                }
+                                if ui.selectable_label(disabled, "不切换").clicked() {
+                                    rules.disable(edge.clone());
+                                }
+                                for (key, name) in names.iter().filter(|(key, _)| key != source) {
+                                    let selected =
+                                        paired.as_ref().is_some_and(|p| p.device == *key);
+                                    if ui.selectable_label(selected, name).clicked() && !selected {
+                                        rules.pair(
+                                            edge.clone(),
+                                            ScreenEdge {
+                                                device: key.clone(),
+                                                side: side.opposite(),
+                                            },
+                                        );
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text(title);
+                        if let Some(mut target) = paired.or(automatic) {
+                            ui.label("从");
+                            if side_picker(ui, "incoming", &mut target.side) {
+                                rules.pair(edge, target);
+                            }
+                            ui.label("进入");
+                        }
+                    })
+                });
+            }
+        });
+        if self.prefs.edges != previous {
+            self.send(Command::Edges(self.prefs.edges.clone()));
+        }
+    }
+
+    fn placement_controls(&mut self, ui: &mut Ui, view: &View) {
+        let peers = &view.peers;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("将");
+            let moving = device_picker(ui, "moving", peers, &mut self.prefs.moving, LOCAL, 146.);
+            ui.label("放在");
+            let anchor =
+                device_picker(ui, "anchor", peers, &mut self.prefs.anchor, moving.id, 146.);
+            let base = anchor.cell;
+            for (dir, label) in [
+                (Direction::Left, "左侧"),
+                (Direction::Right, "右侧"),
+                (Direction::Up, "上方"),
+                (Direction::Down, "下方"),
+            ] {
+                let occupied = peers.iter().find(|p| p.cell == dir.adjacent(base));
+                let current = occupied.is_some_and(|p| p.id == moving.id);
+                let button = Button::new(text(label, 14., if current { WHITE } else { INK }))
+                    .fill(if current { TEAL } else { BG });
+                let mut response = ui.add(button);
+                if let Some(other) = occupied.filter(|_| !current) {
+                    response = response.on_hover_text(format!("与「{}」交换位置", other.name));
                 }
-            });
+                if !current && response.clicked() {
+                    self.prefs.moving.clone_from(&moving.identity);
+                    self.prefs.anchor.clone_from(&anchor.identity);
+                    self.send(Command::Place(moving.id, anchor.id, dir));
+                }
+            }
         });
     }
 
@@ -430,7 +744,7 @@ impl App {
                     let w = (ui.available_width() - 9.) / 2.;
                     for (host, label) in [(true, "共享本机键鼠"), (false, "加入主控机")]
                     {
-                        let selected = self.host == host;
+                        let selected = self.prefs.host == host;
                         if ui
                             .add_sized(
                                 [w, 34.],
@@ -440,7 +754,9 @@ impl App {
                             )
                             .clicked()
                         {
-                            self.host = host;
+                            self.prefs.host = host;
+                            self.show_key = false;
+                            self.copied = None;
                             #[cfg(target_os = "macos")]
                             {
                                 self.access = None;
@@ -453,27 +769,27 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label("本机名称");
                     ui.add(
-                        TextEdit::singleline(&mut self.name)
+                        TextEdit::singleline(&mut self.prefs.name)
                             .char_limit(24)
                             .desired_width(f32::INFINITY),
                     );
                 });
             });
-            if self.host {
+            if self.prefs.host {
                 ui.horizontal(|ui| {
                     ui.label("本机地址");
                     if self.addresses.len() > 1 {
                         ComboBox::from_id_salt("ipv4")
                             .width(165.)
-                            .selected_text(text(&self.ip, 15., TEAL))
+                            .selected_text(text(&self.prefs.ip, 15., TEAL))
                             .show_ui(ui, |ui| {
                                 for addr in &self.addresses {
-                                    ui.selectable_value(&mut self.ip, addr.clone(), addr);
+                                    ui.selectable_value(&mut self.prefs.ip, addr.clone(), addr);
                                 }
                             });
                         note(ui, "选择同网段地址");
                     } else {
-                        ui.label(text(&self.ip, 16., TEAL).strong());
+                        ui.label(text(&self.prefs.ip, 16., TEAL).strong());
                     }
                 });
             } else {
@@ -481,7 +797,7 @@ impl App {
                     ui.label("主控地址");
                     ui.add_enabled(
                         !running,
-                        TextEdit::singleline(&mut self.addr)
+                        TextEdit::singleline(&mut self.prefs.addr)
                             .hint_text("192.168.1.10")
                             .desired_width(f32::INFINITY),
                     );
@@ -489,23 +805,23 @@ impl App {
             }
             ui.horizontal(|ui| {
                 ui.label("配对密钥");
-                let w = ui.available_width() - if self.host { 135. } else { 66. };
-                let edit = TextEdit::singleline(if self.host {
-                    &mut self.key
+                let w = ui.available_width() - if self.prefs.host { 135. } else { 66. };
+                let edit = TextEdit::singleline(if self.prefs.host {
+                    &mut self.key.value
                 } else {
-                    &mut self.code
+                    &mut self.code.value
                 })
                 .password(!self.show_key)
                 .desired_width(w)
                 .hint_text("粘贴主控机密钥");
-                ui.add_enabled(!self.host && !running, edit);
+                ui.add_enabled(!self.prefs.host && !running, edit);
                 if ui
                     .small_button(if self.show_key { "隐藏" } else { "显示" })
                     .clicked()
                 {
                     self.show_key = !self.show_key;
                 }
-                if self.host
+                if self.prefs.host
                     && ui
                         .small_button(if self.copied.is_some_and(|t| t.elapsed().as_secs() < 2) {
                             "已复制"
@@ -514,22 +830,56 @@ impl App {
                         })
                         .clicked()
                 {
-                    ui.ctx().copy_text(self.key.clone());
+                    ui.ctx().copy_text(self.key.value.clone());
                     self.copied = Some(Instant::now());
                 }
             });
-            if self.host {
+            if self.prefs.host {
                 if self.show_key {
-                    ui.monospace(format!("{}\n{}", &self.key[..32], &self.key[32..]));
+                    ui.monospace(format!(
+                        "{}\n{}",
+                        &self.key.value[..32],
+                        &self.key.value[32..]
+                    ));
                 }
-                note(ui, "在其他电脑输入此地址和密钥。仅分享给可信设备。");
+                ui.horizontal_wrapped(|ui| {
+                    note(ui, "密钥会保留，仅分享给可信设备。");
+                    if !running
+                        && ui
+                            .small_button("更换密钥")
+                            .on_hover_text("立即生成新密钥，所有接收机需重新配对")
+                            .clicked()
+                    {
+                        self.key.value = hex::encode(rand::random::<crate::wire::Key>());
+                        self.key.save();
+                        self.copied = None;
+                        self.show_key = false;
+                    }
+                });
             } else {
-                note(ui, "连接即允许主控机操作本机，随时可断开。");
+                ui.horizontal_wrapped(|ui| {
+                    note(ui, "连接即允许主控机操作本机。");
+                    if !running
+                        && !self.code.value.is_empty()
+                        && ui.small_button("忘记密钥").clicked()
+                    {
+                        self.code.value.clear();
+                        self.code.save();
+                        self.show_key = false;
+                    }
+                });
+            }
+            if let Some(error) = if self.prefs.host {
+                self.key.error
+            } else {
+                self.code.error
+            } {
+                ui.colored_label(RED, error);
             }
             if running {
                 if action(
                     ui,
-                    if self.host {
+                    if self.prefs.host {
                         "停止共享"
                     } else {
                         "断开连接"
@@ -537,13 +887,13 @@ impl App {
                     INK,
                 ) {
                     self.session = None;
-                    self.key = hex::encode(rand::random::<[u8; 32]>());
+                    self.save_settings();
                     self.show_key = false;
                     self.error.clear();
                 }
             } else if action(
                 ui,
-                if self.host {
+                if self.prefs.host {
                     "开始共享"
                 } else {
                     "连接主控机"
@@ -606,7 +956,7 @@ impl App {
             }
         }
         if refresh {
-            self.access = Some(platform::access_report(self.host));
+            self.access = Some(platform::access_report(self.prefs.host));
             if self.session.as_ref().is_some_and(|s| !s.running()) {
                 self.session = None;
             }
@@ -618,35 +968,60 @@ impl App {
             ui.set_min_width(ui.available_width());
             title(ui, "流转设置");
             let mut changed = false;
-            if self.host {
+            if self.prefs.host {
                 changed |= toggle(
                     ui,
-                    &mut self.options.edge,
+                    &mut self.prefs.options.edge,
                     "屏幕边缘切换",
-                    "移到主显示器的左侧或右侧",
+                    "左右边缘从上往下计，上下边缘从左往右计",
                 );
+                if self.prefs.options.edge {
+                    ui.horizontal(|ui| {
+                        let range = &mut self.prefs.options.edge_range;
+                        ui.label("统一触发范围");
+                        changed |= ui
+                            .add(
+                                DragValue::new(&mut range.start)
+                                    .range(0..=range.end - 1)
+                                    .suffix("%"),
+                            )
+                            .changed();
+                        ui.label("至");
+                        changed |= ui
+                            .add(
+                                DragValue::new(&mut range.end)
+                                    .range(range.start + 1..=100)
+                                    .suffix("%"),
+                            )
+                            .changed();
+                        if ui.small_button("整条边").clicked() {
+                            *range = EdgeRange::FULL;
+                            changed = true;
+                        }
+                    });
+                }
                 changed |= toggle(
                     ui,
-                    &mut self.options.hotkeys,
+                    &mut self.prefs.options.hotkeys,
                     "快捷键切换",
                     "F8 向左   /   F9 向右   /   F10 回到本机",
                 );
                 changed |= toggle(
                     ui,
-                    &mut self.options.adapt_shortcuts,
+                    &mut self.prefs.options.adapt_shortcuts,
                     "跨系统快捷键适配",
                     "Windows Ctrl 对应 Mac Command，Win 对应 Control",
                 );
             }
             changed |= toggle(
                 ui,
-                &mut self.options.clipboard,
+                &mut self.prefs.options.clipboard,
                 "同步文本剪贴板",
                 "双端开启后同步新复制的文本，包含敏感信息",
             );
             changed |= toggle(
                 ui,
-                &mut self.options.file_clipboard,
+                &mut self.prefs.options.file_clipboard,
                 "同步文件剪贴板",
                 "双端开启后自动传输复制的文件，仅限两台电脑",
             );
@@ -654,19 +1029,20 @@ impl App {
                 ui.label(text(&view.file_status, 13., TEAL));
             }
             if changed {
-                self.send(Command::Update(self.options));
+                self.send(Command::Update(self.prefs.options));
             }
             if view.clipboard_error {
                 ui.colored_label(RED, "剪贴板不可用，请关闭后重新开启");
             }
-            if self.host && view.active != LOCAL && ui.button("立即回到本机  F10").clicked() {
+            if self.prefs.host && view.active != LOCAL && ui.button("立即回到本机  F10").clicked()
+            {
                 self.send(Command::Home);
             }
         });
     }
 
     fn files(&mut self, ui: &mut Ui, view: &View) {
-        let peers: Vec<_> = view.peers.iter().filter(|p| p.0 != LOCAL).collect();
+        let peers: Vec<_> = view.peers.iter().filter(|p| p.id != LOCAL).collect();
         card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -675,28 +1051,28 @@ impl App {
                     note(ui, "连接后即可发送文件");
                     return;
                 }
-                if !peers.iter().any(|p| p.0 == self.selected) {
-                    self.selected = peers[0].0;
-                }
-                let current = peers.iter().find(|p| p.0 == self.selected).unwrap();
-                ComboBox::from_id_salt("target")
-                    .width(120.)
-                    .selected_text(current.1.chars().take(12).collect::<String>())
-                    .show_ui(ui, |ui| {
-                        for p in &peers {
-                            ui.selectable_value(&mut self.selected, p.0, &p.1);
-                        }
-                    });
+                let current = device_picker(
+                    ui,
+                    "target",
+                    &view.peers,
+                    &mut self.prefs.file_target,
+                    LOCAL,
+                    120.,
+                );
                 if ui
-                    .add_enabled(!current.2.busy, Button::new("选择文件"))
+                    .add_enabled(!current.progress.busy, Button::new("选择文件"))
                     .clicked()
                 {
                     if let Some(path) = rfd::FileDialog::new().pick_file() {
-                        self.send(Command::Send(self.selected, path));
+                        self.prefs.file_target.clone_from(&current.identity);
+                        self.send(Command::Send(current.id, path));
                     }
                 }
             });
-            for (id, name, progress) in peers {
+            for DeviceView {
+                id, name, progress, ..
+            } in peers
+            {
                 if let Some((file, size)) = &progress.offer {
                     ui.label(format!("{name} 发来 {file}（{}）", readable_size(*size)));
                     ui.horizontal(|ui| {
@@ -722,7 +1098,6 @@ impl App {
         });
     }
 }
-use egui::Id as IdForUi;
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
@@ -733,6 +1108,9 @@ impl eframe::App for App {
             .frame(Frame::new().fill(BG).inner_margin(24))
             .show(ctx, |ui| {
                 self.header(ui, &view, running);
+                if let Some(error) = &self.save_error {
+                    ui.colored_label(RED, error);
+                }
                 ui.add_space(5.);
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -746,5 +1124,15 @@ impl eframe::App for App {
                         });
                     });
             });
+        if self.last_save.elapsed() >= Duration::from_millis(350) {
+            self.save_settings();
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.session = None;
+        self.save_settings();
     }
 }

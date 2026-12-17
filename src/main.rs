@@ -4,6 +4,7 @@ mod clipboard;
 mod platform;
 mod router;
 mod session;
+mod settings;
 mod transfer;
 mod ui;
 mod wire;

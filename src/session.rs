@@ -1,9 +1,10 @@
 use crate::{
     clipboard::{Change, Clipboard, FileSync},
     platform::{self, Injector},
-    router::{Router, Shared, LOCAL},
+    router::{Axis, Cell, Direction, EdgeRange, EdgeRules, Router, Shared, LOCAL},
+    settings::SharedPositions,
     transfer::{Progress, Transfer},
-    wire::{self, Event, Id, Key, Link, Packet, Screen, MAX_TEXT},
+    wire::{self, DeviceId, Event, Id, Key, Link, Packet, Screen, MAX_TEXT},
 };
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use std::{
@@ -20,32 +21,65 @@ use std::{
 
 pub const PORT: u16 = 42761;
 pub struct Config {
+    pub edges: EdgeRules,
+    pub device: DeviceId,
+    pub positions: SharedPositions,
     pub name: String,
     pub key: Key,
     pub host: Option<SocketAddr>, // None starts a controller.
     pub options: Options,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Options {
     pub edge: bool,
+    pub default_side: Direction,
+    pub edge_range: EdgeRange,
     pub hotkeys: bool,
     pub adapt_shortcuts: bool,
     pub clipboard: bool,
     pub file_clipboard: bool,
 }
 
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            edge: true,
+            default_side: Direction::Right,
+            edge_range: EdgeRange::FULL,
+            hotkeys: true,
+            adapt_shortcuts: true,
+            clipboard: false,
+            file_clipboard: false,
+        }
+    }
+}
+
 pub enum Command {
     Update(Options),
-    Reorder(Id, i32),
+    Edges(EdgeRules),
+    Place(Id, Id, Direction),
+    ResetLayout,
     Send(Id, PathBuf),
     Answer(Id, Option<PathBuf>),
     Home,
 }
 
+#[derive(Clone)]
+pub struct DeviceView {
+    pub id: Id,
+    pub identity: String,
+    pub name: String,
+    pub progress: Progress,
+    pub cell: Cell,
+}
+
 #[derive(Default, Clone)]
 pub struct View {
-    pub peers: Vec<(Id, String, Progress)>,
+    pub peers: Vec<DeviceView>,
+    pub routes: Vec<(Id, Direction, Id, Direction)>,
+    pub unreachable: Option<String>,
     pub active: Id,
     pub status: String,
     pub clipboard_error: bool,
@@ -107,6 +141,7 @@ impl Drop for Session {
 
 struct Peer {
     name: String,
+    identity: String,
     link: Link,
     clipboard: bool,
     file_sync: bool,
@@ -118,13 +153,14 @@ impl Drop for Peer {
     }
 }
 
-fn dial(addr: SocketAddr, key: Key, name: String, size: Screen, tx: Sender<Event>) {
+fn dial(addr: SocketAddr, config: &Config, size: Screen, tx: Sender<Event>) {
+    let (key, name, device) = (config.key, config.name.clone(), config.device);
     thread::spawn(move || {
         let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_secs(4)) else {
             let _ = tx.send(Event::Failed("连接失败，请检查地址、局域网及防火墙".into()));
             return;
         };
-        if wire::connect(s, false, key, name, size, tx.clone()).is_err() {
+        if wire::connect(s, false, key, name, size, device, tx.clone()).is_err() {
             let _ = tx.send(Event::Failed("配对失败，请确认密钥和软件版本".into()));
         }
     });
@@ -143,12 +179,13 @@ fn accept(
     if let Ok((s, _)) = listener.accept() {
         let tx = tx.clone();
         let key = config.key;
+        let device = config.device;
         let name = config.name.clone();
         let count = count.clone();
         count.fetch_add(1, Ordering::AcqRel);
         thread::spawn(move || {
             if s.set_nonblocking(false).is_ok() {
-                let _ = wire::connect(s, true, key, name, size, tx);
+                let _ = wire::connect(s, true, key, name, size, device, tx);
             }
             count.fetch_sub(1, Ordering::AcqRel);
         });
@@ -156,7 +193,9 @@ fn accept(
 }
 
 struct Runtime {
+    default_side: Direction,
     peers: HashMap<Id, Peer>,
+    positions: SharedPositions,
     router: Shared,
     injector: Injector,
     size: Screen,
@@ -170,6 +209,45 @@ struct Runtime {
 }
 
 impl Runtime {
+    fn join_layout(&self, id: Id, size: Screen) {
+        let peer = &self.peers[&id];
+        let mut saved = self.positions.lock().unwrap();
+        if !saved.contains_key(&peer.identity) {
+            let mut next = self.default_side.adjacent((0, 0));
+            while saved.values().any(|&cell| cell == next) {
+                next = self.default_side.adjacent(next);
+            }
+            saved.insert(peer.identity.clone(), next);
+        }
+        let online: Vec<_> = self
+            .peers
+            .iter()
+            .map(|(&id, p)| (id, saved[&p.identity]))
+            .collect();
+        drop(saved);
+        let mut router = self.router.lock().unwrap();
+        router.add(id, peer.identity.clone(), size, peer.link.clone());
+        router.restore(&online);
+    }
+
+    // Only explicit edits replace remembered positions. A disconnect can
+    // temporarily compact the live grid, but must not overwrite offline slots.
+    fn edit_layout(&self, edit: impl FnOnce(&mut Router)) {
+        let mut router = self.router.lock().unwrap();
+        edit(&mut router);
+        let layout = router.layout();
+        drop(router);
+        let (x, y) = layout[0].1;
+        let mut saved = self.positions.lock().unwrap();
+        let cols = Axis::new(self.peers.values().map(|p| saved[&p.identity].0));
+        let rows = Axis::new(self.peers.values().map(|p| saved[&p.identity].1));
+        for (id, (col, row)) in layout.into_iter().skip(1) {
+            let cell = (cols.saved(col - x), rows.saved(row - y));
+            saved.retain(|_, old| *old != cell);
+            saved.insert(self.peers[&id].identity.clone(), cell);
+        }
+    }
+
     // File copies have exactly one destination. Never fan out files like text.
     fn file_peer(&self) -> Option<Id> {
         if !self.files_enabled || self.peers.len() != 1 {
@@ -232,6 +310,7 @@ impl Runtime {
     }
 
     fn update(&mut self, o: Options) {
+        self.default_side = o.default_side;
         let previous = self.text_enabled;
         let previous_files = self.files_enabled;
         if !o.clipboard && !o.file_clipboard {
@@ -252,13 +331,22 @@ impl Runtime {
         }
         let mut r = self.router.lock().unwrap();
         r.edge = o.edge;
+        r.edge_range = o.edge_range;
         r.hotkeys = o.hotkeys;
         r.adapt_shortcuts = o.adapt_shortcuts;
     }
     fn command(&mut self, c: Command) {
         match c {
             Command::Update(o) => self.update(o),
-            Command::Reorder(id, d) => self.router.lock().unwrap().reorder(id, d),
+            Command::Edges(edges) => self.router.lock().unwrap().set_edges(edges),
+            Command::Place(id, anchor, dir)
+                if self.peers.contains_key(&id)
+                    && (anchor == LOCAL || self.peers.contains_key(&anchor)) =>
+            {
+                self.edit_layout(|r| r.place(id, anchor, dir))
+            }
+            Command::Place(..) => (),
+            Command::ResetLayout => self.edit_layout(Router::reset_layout),
             Command::Home => self.router.lock().unwrap().home(),
             Command::Send(id, path) => {
                 if let Some(p) = self.peers.get_mut(&id) {
@@ -282,25 +370,36 @@ impl Runtime {
     fn event(&mut self, event: Event) -> Result<(), String> {
         match event {
             Event::Failed(msg) => return Err(msg),
-            Event::Joined(id, name, size, link) => {
+            Event::Joined(id, name, size, link, device) => {
                 if self.peers.contains_key(&id) || (!self.host && !self.peers.is_empty()) {
                     link.close();
                     return Ok(());
                 }
-                if self.host {
-                    self.router.lock().unwrap().add(id, size, link.clone());
+                let base = device.map_or_else(
+                    || format!("name:{name}"),
+                    |d| format!("id:{}", hex::encode(d)),
+                );
+                let mut identity = base.clone();
+                let mut suffix = 1;
+                while self.peers.values().any(|p| p.identity == identity) {
+                    suffix += 1;
+                    identity = format!("{base}#{suffix}");
                 }
                 link.send(Packet::ClipboardEnabled(self.text_enabled));
                 self.peers.insert(
                     id,
                     Peer {
                         name,
+                        identity,
                         link,
                         clipboard: false,
                         file_sync: false,
                         transfer: Transfer::default(),
                     },
                 );
+                if self.host {
+                    self.join_layout(id, size);
+                }
                 self.announce_files();
             }
             Event::Left(id, msg) => {
@@ -374,25 +473,33 @@ impl Runtime {
     }
     fn view(&self, local: &str) -> View {
         let r = self.router.lock().unwrap();
-        let mut order = r.order();
+        let mut layout = r.layout();
+        let routes = r.routes();
+        let reachable = r.reachable();
         let mut active = r.active;
         if !self.host {
-            order.extend(self.peers.keys());
+            layout.extend(self.peers.keys().map(|&id| (id, (-1, 0))));
             if !self.focused {
                 active = self.peers.keys().next().copied().unwrap_or(LOCAL);
             }
         }
         drop(r);
-        let peers = order
+        let peers: Vec<_> = layout
             .into_iter()
-            .filter_map(|id| {
-                if id == LOCAL {
-                    Some((id, local.to_owned(), Progress::default()))
+            .filter_map(|(id, cell)| {
+                let (name, progress, identity) = if id == LOCAL {
+                    (local.to_owned(), Progress::default(), String::new())
                 } else {
-                    self.peers
-                        .get(&id)
-                        .map(|p| (id, p.name.clone(), p.transfer.progress()))
-                }
+                    let p = self.peers.get(&id)?;
+                    (p.name.clone(), p.transfer.progress(), p.identity.clone())
+                };
+                Some(DeviceView {
+                    id,
+                    identity,
+                    name,
+                    progress,
+                    cell,
+                })
             })
             .collect();
         let status = match (self.host, self.peers.is_empty(), self.focused) {
@@ -402,8 +509,14 @@ impl Runtime {
             (false, false, true) => "正在接收键鼠输入".into(),
             (false, false, false) => "已连接主控机".into(),
         };
+        let unreachable = peers
+            .iter()
+            .find(|p| self.host && !reachable.contains(&p.id))
+            .map(|p| p.name.clone());
         View {
             peers,
+            routes,
+            unreachable,
             active,
             status,
             clipboard_error: self.clip_error,
@@ -424,10 +537,13 @@ fn run(
     }
     let size = platform::screen();
     let router = Arc::new(Mutex::new(Router::new(size)));
+    router.lock().unwrap().set_edges(config.edges.clone());
     let host = config.host.is_none();
     let (tx, rx) = bounded(1024);
     let mut runtime = Runtime {
+        default_side: config.options.default_side,
         peers: HashMap::new(),
+        positions: config.positions.clone(),
         router: router.clone(),
         injector: Injector::default(),
         size,
@@ -441,7 +557,7 @@ fn run(
     };
     runtime.update(config.options);
     let listener = if let Some(addr) = config.host {
-        dial(addr, config.key, config.name.clone(), size, tx.clone());
+        dial(addr, &config, size, tx.clone());
         None
     } else {
         let socket = TcpListener::bind(("0.0.0.0", PORT))
@@ -487,6 +603,11 @@ fn run(
             last_view = Instant::now();
         }
     }
+    for command in commands.try_iter() {
+        if matches!(command, Command::Place(..) | Command::ResetLayout) {
+            runtime.command(command);
+        }
+    }
     runtime.router.lock().unwrap().home();
     Ok(())
 }
@@ -497,7 +618,9 @@ mod tests {
     fn controller() -> Runtime {
         let size = Screen { w: 800, h: 600 };
         Runtime {
+            default_side: Direction::Right,
             peers: HashMap::new(),
+            positions: Default::default(),
             router: Arc::new(Mutex::new(Router::new(size))),
             injector: Injector::default(),
             size,
@@ -509,6 +632,131 @@ mod tests {
             clip_error: false,
             focused: false,
         }
+    }
+
+    fn join(app: &mut Runtime, id: Id, name: &str, device: Option<DeviceId>) -> Receiver<Packet> {
+        let (tx, rx) = unbounded();
+        let link = Link {
+            platform: None,
+            fast: tx.clone(),
+            normal: tx,
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        app.event(Event::Joined(id, name.into(), app.size, link, device))
+            .unwrap();
+        rx
+    }
+
+    #[test]
+    fn custom_edges_reserve_offline_target_and_follow_it_on_reconnect() {
+        use crate::router::{Direction::*, ScreenEdge};
+        let mut app = controller();
+        let _a = join(&mut app, 1, "A", Some([1; 16]));
+        let _b = join(&mut app, 2, "B", Some([2; 16]));
+        let mut rules = EdgeRules::default();
+        rules.pair(
+            ScreenEdge {
+                device: String::new(),
+                side: Right,
+            },
+            ScreenEdge {
+                device: app.peers[&2].identity.clone(),
+                side: Down,
+            },
+        );
+        app.command(Command::Edges(rules));
+        assert!(app.view("host").routes.contains(&(LOCAL, Right, 2, Down)));
+        app.event(Event::Left(2, String::new())).unwrap();
+        assert!(!app.router.lock().unwrap().motion(799, 300, 1, 0));
+        let _b = join(&mut app, 42, "B2", Some([2; 16]));
+        let mut router = app.router.lock().unwrap();
+        assert!(router.motion(799, 300, 1, 0));
+        assert_eq!(router.active, 42);
+        assert!(router.routes().contains(&(42, Down, LOCAL, Right)));
+    }
+
+    #[test]
+    fn default_edge_only_applies_to_new_devices() {
+        let mut app = controller();
+        app.command(Command::Update(Options {
+            default_side: Direction::Up,
+            ..Default::default()
+        }));
+        let _a = join(&mut app, 1, "A", None);
+        app.event(Event::Left(1, String::new())).unwrap();
+        app.command(Command::Update(Options::default()));
+        let _b = join(&mut app, 2, "B", None);
+        let _a = join(&mut app, 3, "A", None);
+        assert_eq!(
+            app.router.lock().unwrap().layout(),
+            vec![(LOCAL, (0, 0)), (2, (1, 0)), (3, (0, -1))]
+        );
+    }
+
+    #[test]
+    fn reconnect_restores_layout_after_restart_rename_and_reversed_join_order() {
+        use crate::settings::Preferences;
+        let mut app = controller();
+        let _one = join(&mut app, 1, "Mac", Some([1; 16]));
+        let _two = join(&mut app, 2, "Mac", Some([2; 16]));
+        app.command(Command::Place(1, LOCAL, Direction::Up));
+        app.command(Command::Place(2, 1, Direction::Left));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let prefs = Preferences {
+            positions: app.positions.lock().unwrap().clone(),
+            ..Default::default()
+        };
+        prefs.save(&path).unwrap();
+        drop(app);
+
+        let mut app = controller();
+        *app.positions.lock().unwrap() = Preferences::load(&path).unwrap().positions;
+        let _two = join(&mut app, 22, "已改名", Some([2; 16]));
+        let _one = join(&mut app, 11, "Mac", Some([1; 16]));
+        let mut router = app.router.lock().unwrap();
+        assert_eq!(
+            router.layout(),
+            vec![(LOCAL, (0, 0)), (22, (-1, -1)), (11, (0, -1))]
+        );
+        assert!(router.motion(250, 0, 0, -2));
+        assert_eq!(router.active, 11);
+    }
+
+    #[test]
+    fn editing_another_device_does_not_overwrite_an_offline_slot() {
+        let mut app = controller();
+        let _a = join(&mut app, 1, "A", None);
+        let _b = join(&mut app, 2, "B", None);
+        let _c = join(&mut app, 3, "C", None);
+        app.event(Event::Left(1, String::new())).unwrap();
+        app.command(Command::Place(3, LOCAL, Direction::Up));
+        let _a = join(&mut app, 4, "A", None);
+        assert_eq!(
+            app.router.lock().unwrap().layout(),
+            vec![(LOCAL, (0, 0)), (2, (2, 0)), (3, (0, -1)), (4, (1, 0))]
+        );
+    }
+
+    #[test]
+    fn temporary_gaps_and_layout_reset_survive_reconnect_for_legacy_peers() {
+        let mut app = controller();
+        let _a = join(&mut app, 1, "A", None);
+        let _b = join(&mut app, 2, "B", None);
+        app.event(Event::Left(1, String::new())).unwrap();
+        assert_eq!(app.router.lock().unwrap().layout()[1].1, (1, 0));
+        let _a = join(&mut app, 3, "A", None);
+        assert_eq!(
+            app.router.lock().unwrap().layout(),
+            vec![(LOCAL, (0, 0)), (2, (2, 0)), (3, (1, 0))]
+        );
+        app.command(Command::ResetLayout);
+        app.event(Event::Left(2, String::new())).unwrap();
+        let _b = join(&mut app, 4, "B", None);
+        assert_eq!(
+            app.router.lock().unwrap().layout(),
+            vec![(LOCAL, (0, 0)), (3, (2, 0)), (4, (1, 0))]
+        );
     }
 
     #[test]
@@ -527,7 +775,7 @@ mod tests {
             )
         };
         let (link, rx) = peer();
-        app.event(Event::Joined(1, "Mac".into(), app.size, link))
+        app.event(Event::Joined(1, "Mac".into(), app.size, link, None))
             .unwrap();
         assert_eq!(rx.try_recv().unwrap(), Packet::ClipboardEnabled(false));
         assert_eq!(rx.try_recv().unwrap(), Packet::FileSync(false));
@@ -539,7 +787,7 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), Packet::FileSync(true));
         assert_eq!(app.file_peer(), Some(1));
         let (other, _rx) = peer();
-        app.event(Event::Joined(2, "other".into(), app.size, other))
+        app.event(Event::Joined(2, "other".into(), app.size, other, None))
             .unwrap();
         assert_eq!(app.file_peer(), None);
         assert_eq!(rx.try_recv().unwrap(), Packet::FileSync(false));
@@ -554,22 +802,9 @@ mod tests {
     #[test]
     fn clipboard_negotiation_excludes_disabled_peers_and_origin() {
         let mut app = controller();
-        let size = app.size;
         let mut receivers = vec![];
         for id in 1..=3 {
-            let (tx, rx) = unbounded();
-            app.event(Event::Joined(
-                id,
-                id.to_string(),
-                size,
-                Link {
-                    platform: None,
-                    fast: tx.clone(),
-                    normal: tx,
-                    closed: Arc::new(AtomicBool::new(false)),
-                },
-            ))
-            .unwrap();
+            let rx = join(&mut app, id, &id.to_string(), None);
             assert_eq!(rx.try_recv().unwrap(), Packet::ClipboardEnabled(false));
             receivers.push(rx);
         }

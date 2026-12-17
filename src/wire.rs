@@ -15,6 +15,7 @@ use std::{
 pub const CHUNK: usize = 32 * 1024;
 pub const MAX_TEXT: usize = 48 * 1024;
 pub type Id = u64;
+pub type DeviceId = [u8; 16];
 pub type Key = [u8; 32];
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -83,7 +84,7 @@ impl Link {
 }
 
 pub enum Event {
-    Joined(Id, String, Screen, Link),
+    Joined(Id, String, Screen, Link, Option<DeviceId>),
     Message(Id, Packet),
     Left(Id, String),
     Failed(String),
@@ -161,24 +162,22 @@ fn receive(
 
 // Original clients decode only the Hello prefix with postcard::from_bytes.
 // Keep that prefix intact so mixed-version pairs can still use basic features.
-fn decode_hello(bytes: &[u8]) -> Result<(String, Screen, Option<Platform>)> {
+fn decode_hello(bytes: &[u8]) -> Result<(String, Screen, Option<Platform>, Option<DeviceId>)> {
     let (Packet::Hello(name, size), extra) = postcard::take_from_bytes(bytes)? else {
         return Err("invalid handshake".into());
     };
-    let platform = if extra.is_empty() {
-        None
-    } else {
-        Some(postcard::from_bytes(extra)?)
-    };
-    Ok((name, size, platform))
+    if extra.is_empty() {
+        return Ok((name, size, None, None));
+    }
+    let (platform, extra) = postcard::take_from_bytes(extra)?;
+    let device = (!extra.is_empty())
+        .then(|| postcard::from_bytes(extra))
+        .transpose()?;
+    Ok((name, size, Some(platform), device))
 }
 
-fn send(stream: &mut TcpStream, cipher: &Cipher, p: &Packet, buf: &mut [u8]) -> Result<()> {
-    let bytes = if matches!(p, Packet::Hello(..)) {
-        postcard::to_allocvec(&(p, LOCAL_PLATFORM))?
-    } else {
-        postcard::to_allocvec(p)?
-    };
+fn send(stream: &mut TcpStream, cipher: &Cipher, p: &impl Serialize, buf: &mut [u8]) -> Result<()> {
+    let bytes = postcard::to_allocvec(p)?;
     let len = cipher.lock().unwrap().write_message(&bytes, buf)?;
     write_frame(stream, &buf[..len])?;
     Ok(())
@@ -213,6 +212,7 @@ pub fn connect(
     key: Key,
     name: String,
     size: Screen,
+    device: DeviceId,
     events: Sender<Event>,
 ) -> Result<()> {
     let cipher = Arc::new(Mutex::new(handshake(&mut stream, host, &key)?));
@@ -221,10 +221,10 @@ pub fn connect(
     send(
         &mut stream,
         &cipher,
-        &Packet::Hello(name, size),
+        &(Packet::Hello(name, size), LOCAL_PLATFORM, device),
         &mut encrypted,
     )?;
-    let (name, screen, platform) = decode_hello(read_payload(
+    let (name, screen, platform, device) = decode_hello(read_payload(
         &mut stream,
         &cipher,
         &mut encrypted,
@@ -252,7 +252,7 @@ pub fn connect(
     let tx_cipher = cipher.clone();
     thread::spawn(move || writer(output, tx_cipher, input, data, closed));
     events
-        .send(Event::Joined(id, name, screen, link.clone()))
+        .send(Event::Joined(id, name, screen, link.clone(), device))
         .map_err(|_| "stopped")?;
     while !link.dead() {
         match receive(&mut stream, &cipher, &mut encrypted, &mut plain) {
@@ -286,6 +286,12 @@ mod tests {
         assert_eq!(decode_hello(&old).unwrap().2, None);
         assert_eq!(decode_hello(&new).unwrap().2, Some(Platform::Mac));
         assert_eq!(postcard::from_bytes::<Packet>(&new).unwrap(), hello);
+        let identified = postcard::to_allocvec(&(&hello, Platform::Mac, [7u8; 16])).unwrap();
+        assert_eq!(decode_hello(&identified).unwrap().3, Some([7; 16]));
+        assert_eq!(
+            postcard::from_bytes::<(Packet, Platform)>(&identified).unwrap(),
+            (hello, Platform::Mac)
+        );
     }
 
     fn next(rx: &Receiver<Event>) -> Event {
@@ -308,6 +314,7 @@ mod tests {
                 [7; 32],
                 "主机".into(),
                 size,
+                [1; 16],
                 a,
             )
         });
@@ -318,19 +325,21 @@ mod tests {
                 [7; 32],
                 "客机".into(),
                 size,
+                [2; 16],
                 b,
             )
         });
-        let Event::Joined(id, name, remote, tx) = next(&host) else {
+        let Event::Joined(id, name, remote, tx, device) = next(&host) else {
             panic!()
         };
-        let Event::Joined(_, _, _, rx) = next(&client) else {
+        assert_eq!(device, Some([2; 16]));
+        let Event::Joined(_, _, _, rx, _) = next(&client) else {
             panic!()
         };
         assert_eq!(name, "客机");
         assert_eq!(tx.platform, Some(LOCAL_PLATFORM));
         let mut router = Router::new(size);
-        router.add(id, remote, tx.clone());
+        router.add(id, name, remote, tx.clone());
         router.motion(1919, 300, 5, 0);
         router.input(Packet::Key(65, true));
         router.home();
