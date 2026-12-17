@@ -246,6 +246,7 @@ mod tests {
         let (tx, rx) = unbounded();
         (
             Link {
+                platform: None,
                 fast: tx.clone(),
                 normal: tx,
                 closed: Arc::new(AtomicBool::new(false)),

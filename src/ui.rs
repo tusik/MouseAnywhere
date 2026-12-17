@@ -204,7 +204,9 @@ impl App {
             options: Options {
                 edge: true,
                 hotkeys: true,
+                adapt_shortcuts: true,
                 clipboard: false,
+                file_clipboard: false,
             },
             selected: LOCAL,
             error: String::new(),
@@ -629,6 +631,12 @@ impl App {
                     "快捷键切换",
                     "F8 向左   /   F9 向右   /   F10 回到本机",
                 );
+                changed |= toggle(
+                    ui,
+                    &mut self.options.adapt_shortcuts,
+                    "跨系统快捷键适配",
+                    "Windows Ctrl 对应 Mac Command，Win 对应 Control",
+                );
             }
             changed |= toggle(
                 ui,
@@ -636,6 +644,15 @@ impl App {
                 "同步文本剪贴板",
                 "双端开启后同步新复制的文本，包含敏感信息",
             );
+            changed |= toggle(
+                ui,
+                &mut self.options.file_clipboard,
+                "同步文件剪贴板",
+                "双端开启后自动传输复制的文件，仅限两台电脑",
+            );
+            if !view.file_status.is_empty() {
+                ui.label(text(&view.file_status, 13., TEAL));
+            }
             if changed {
                 self.send(Command::Update(self.options));
             }

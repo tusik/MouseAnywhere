@@ -1,4 +1,5 @@
 use crate::{
+    clipboard::{Change, Clipboard, FileSync},
     platform::{self, Injector},
     router::{Router, Shared, LOCAL},
     transfer::{Progress, Transfer},
@@ -29,7 +30,9 @@ pub struct Config {
 pub struct Options {
     pub edge: bool,
     pub hotkeys: bool,
+    pub adapt_shortcuts: bool,
     pub clipboard: bool,
+    pub file_clipboard: bool,
 }
 
 pub enum Command {
@@ -46,6 +49,7 @@ pub struct View {
     pub active: Id,
     pub status: String,
     pub clipboard_error: bool,
+    pub file_status: String,
 }
 
 pub struct Session {
@@ -105,41 +109,12 @@ struct Peer {
     name: String,
     link: Link,
     clipboard: bool,
+    file_sync: bool,
     transfer: Transfer,
 }
 impl Drop for Peer {
     fn drop(&mut self) {
         self.link.close();
-    }
-}
-
-struct Clipboard {
-    system: arboard::Clipboard,
-    previous: Option<String>,
-}
-impl Clipboard {
-    fn open() -> Option<Self> {
-        let mut system = arboard::Clipboard::new().ok()?;
-        let previous = system.get_text().ok();
-        Some(Self { system, previous })
-    }
-    fn poll(&mut self, key: &Key) -> Option<String> {
-        let text = self.system.get_text().ok()?;
-        if Some(&text) == self.previous.as_ref() {
-            return None;
-        }
-        self.previous = Some(text.clone());
-        if text.is_empty() || text.len() > MAX_TEXT || text.contains(&hex::encode(key)) {
-            return None;
-        }
-        Some(text)
-    }
-    fn put(&mut self, text: String) -> bool {
-        if self.system.set_text(text.clone()).is_err() {
-            return false;
-        }
-        self.previous = Some(text);
-        true
     }
 }
 
@@ -187,27 +162,98 @@ struct Runtime {
     size: Screen,
     host: bool,
     clip: Option<Clipboard>,
+    text_enabled: bool,
+    files_enabled: bool,
+    files: FileSync,
     clip_error: bool,
     focused: bool,
 }
 
 impl Runtime {
+    // File copies have exactly one destination. Never fan out files like text.
+    fn file_peer(&self) -> Option<Id> {
+        if !self.files_enabled || self.peers.len() != 1 {
+            return None;
+        }
+        let (&id, p) = self.peers.iter().next()?;
+        (p.file_sync && p.link.platform.is_some() && !p.link.dead()).then_some(id)
+    }
+
+    fn announce_files(&mut self) {
+        let available = self.files_enabled && self.peers.len() == 1;
+        if !available {
+            self.files = FileSync::default();
+        }
+        for peer in self.peers.values() {
+            if peer.link.platform.is_some() {
+                peer.link.send(Packet::FileSync(available));
+            }
+        }
+    }
+
+    fn file_status(&self) -> String {
+        if !self.files_enabled || self.peers.is_empty() {
+            return String::new();
+        }
+        if self.peers.len() != 1 {
+            return "多台接收机在线，文件剪贴板已暂停".into();
+        }
+        if self.file_peer().is_none() {
+            return "请在对端更新程序并开启文件剪贴板".into();
+        }
+        let status = self.files.status();
+        if status.is_empty() {
+            "已连接，可复制普通文件".into()
+        } else {
+            status
+        }
+    }
+
+    fn poll_clipboard(&mut self, key: &Key) {
+        let target = self.file_peer();
+        let Some(change) = self
+            .clip
+            .as_mut()
+            .and_then(|clip| clip.poll(key, self.text_enabled, target.is_some()))
+        else {
+            return;
+        };
+        if let Some(id) = target {
+            let link = &self.peers[&id].link;
+            if let Change::Files(paths) = change {
+                self.files.start(paths, link);
+                return;
+            }
+            self.files.cancel(link);
+        }
+        if let Change::Text(text) = change {
+            self.broadcast(LOCAL, &text);
+        }
+    }
+
     fn update(&mut self, o: Options) {
-        let previous = self.clip.is_some();
-        if !o.clipboard {
+        let previous = self.text_enabled;
+        let previous_files = self.files_enabled;
+        if !o.clipboard && !o.file_clipboard {
             self.clip = None;
         } else if self.clip.is_none() {
             self.clip = Clipboard::open();
         }
-        self.clip_error = o.clipboard && self.clip.is_none();
-        if previous != self.clip.is_some() {
+        self.clip_error = (o.clipboard || o.file_clipboard) && self.clip.is_none();
+        self.text_enabled = o.clipboard && self.clip.is_some();
+        self.files_enabled = o.file_clipboard && self.clip.is_some();
+        if previous_files != self.files_enabled {
+            self.announce_files();
+        }
+        if previous != self.text_enabled {
             for p in self.peers.values() {
-                p.link.send(Packet::ClipboardEnabled(self.clip.is_some()));
+                p.link.send(Packet::ClipboardEnabled(self.text_enabled));
             }
         }
         let mut r = self.router.lock().unwrap();
         r.edge = o.edge;
         r.hotkeys = o.hotkeys;
+        r.adapt_shortcuts = o.adapt_shortcuts;
     }
     fn command(&mut self, c: Command) {
         match c {
@@ -244,25 +290,30 @@ impl Runtime {
                 if self.host {
                     self.router.lock().unwrap().add(id, size, link.clone());
                 }
-                link.send(Packet::ClipboardEnabled(self.clip.is_some()));
+                link.send(Packet::ClipboardEnabled(self.text_enabled));
                 self.peers.insert(
                     id,
                     Peer {
                         name,
                         link,
                         clipboard: false,
+                        file_sync: false,
                         transfer: Transfer::default(),
                     },
                 );
+                self.announce_files();
             }
             Event::Left(id, msg) => {
                 self.peers.remove(&id);
+                self.files = FileSync::default();
+                self.announce_files();
                 if !self.host {
                     return Err(msg);
                 }
                 self.router.lock().unwrap().remove(id);
             }
             Event::Message(id, packet) => {
+                let file_peer = self.file_peer();
                 let Some(peer) = self.peers.get_mut(&id) else {
                     return Ok(());
                 };
@@ -271,13 +322,31 @@ impl Runtime {
                 }
                 match packet {
                     Packet::ClipboardEnabled(enabled) => peer.clipboard = enabled,
+                    Packet::FileSync(enabled) => {
+                        peer.file_sync = enabled;
+                        if !enabled {
+                            self.files = FileSync::default();
+                        }
+                    }
+                    Packet::ClipStart(..)
+                    | Packet::ClipData(_)
+                    | Packet::ClipFinish(_)
+                    | Packet::ClipResult(..) => {
+                        if file_peer == Some(id) {
+                            if let Some(clip) = &mut self.clip {
+                                self.files.receive(packet, &peer.link, clip);
+                            }
+                        }
+                    }
                     Packet::Text(text)
                         if peer.clipboard && !text.is_empty() && text.len() <= MAX_TEXT =>
                     {
-                        if let Some(clip) = &mut self.clip {
-                            self.clip_error = !clip.put(text.clone());
-                            if self.host {
-                                self.broadcast(id, &text);
+                        if self.text_enabled {
+                            if let Some(clip) = &mut self.clip {
+                                self.clip_error = !clip.put(text.clone());
+                                if self.host {
+                                    self.broadcast(id, &text);
+                                }
                             }
                         }
                     }
@@ -290,6 +359,10 @@ impl Runtime {
                     {
                         if let Packet::Focus(f) = packet {
                             self.focused = f;
+                        }
+                        // Never paste the *previous* clipboard while the new files are in flight.
+                        if self.files.receiving() && self.injector.is_paste(&packet) {
+                            return Ok(());
                         }
                         self.injector.apply(packet, self.size);
                     }
@@ -334,6 +407,7 @@ impl Runtime {
             active,
             status,
             clipboard_error: self.clip_error,
+            file_status: self.file_status(),
         }
     }
 }
@@ -359,6 +433,9 @@ fn run(
         size,
         host,
         clip: None,
+        text_enabled: false,
+        files_enabled: false,
+        files: FileSync::default(),
         clip_error: false,
         focused: false,
     };
@@ -395,11 +472,12 @@ fn run(
                 runtime.event(e)?;
             }
         }
-        if last_clip.elapsed() >= Duration::from_millis(350) {
-            if let Some(text) = runtime.clip.as_mut().and_then(|c| c.poll(&config.key)) {
-                runtime.broadcast(LOCAL, &text);
-            }
+        if last_clip.elapsed() >= Duration::from_millis(50) {
+            runtime.poll_clipboard(&config.key);
             last_clip = Instant::now();
+        }
+        if let Some(id) = runtime.file_peer() {
+            runtime.files.pump(&runtime.peers[&id].link);
         }
         for p in runtime.peers.values_mut() {
             p.transfer.pump(&p.link);
@@ -416,19 +494,67 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn clipboard_negotiation_excludes_disabled_peers_and_origin() {
+    fn controller() -> Runtime {
         let size = Screen { w: 800, h: 600 };
-        let mut app = Runtime {
+        Runtime {
             peers: HashMap::new(),
             router: Arc::new(Mutex::new(Router::new(size))),
             injector: Injector::default(),
             size,
             host: true,
             clip: None,
+            text_enabled: false,
+            files_enabled: false,
+            files: FileSync::default(),
             clip_error: false,
             focused: false,
+        }
+    }
+
+    #[test]
+    fn file_clipboard_requires_both_peers_and_pauses_when_another_joins() {
+        let mut app = controller();
+        let peer = || {
+            let (tx, rx) = unbounded();
+            (
+                Link {
+                    platform: Some(wire::Platform::Mac),
+                    fast: tx.clone(),
+                    normal: tx,
+                    closed: Arc::new(AtomicBool::new(false)),
+                },
+                rx,
+            )
         };
+        let (link, rx) = peer();
+        app.event(Event::Joined(1, "Mac".into(), app.size, link))
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Packet::ClipboardEnabled(false));
+        assert_eq!(rx.try_recv().unwrap(), Packet::FileSync(false));
+        app.event(Event::Message(1, Packet::FileSync(true)))
+            .unwrap();
+        assert_eq!(app.file_peer(), None);
+        app.files_enabled = true;
+        app.announce_files();
+        assert_eq!(rx.try_recv().unwrap(), Packet::FileSync(true));
+        assert_eq!(app.file_peer(), Some(1));
+        let (other, _rx) = peer();
+        app.event(Event::Joined(2, "other".into(), app.size, other))
+            .unwrap();
+        assert_eq!(app.file_peer(), None);
+        assert_eq!(rx.try_recv().unwrap(), Packet::FileSync(false));
+        app.event(Event::Left(2, "".into())).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Packet::FileSync(true));
+        assert_eq!(app.file_peer(), Some(1));
+        app.event(Event::Message(1, Packet::FileSync(false)))
+            .unwrap();
+        assert_eq!(app.file_peer(), None);
+    }
+
+    #[test]
+    fn clipboard_negotiation_excludes_disabled_peers_and_origin() {
+        let mut app = controller();
+        let size = app.size;
         let mut receivers = vec![];
         for id in 1..=3 {
             let (tx, rx) = unbounded();
@@ -437,6 +563,7 @@ mod tests {
                 id.to_string(),
                 size,
                 Link {
+                    platform: None,
                     fast: tx.clone(),
                     normal: tx,
                     closed: Arc::new(AtomicBool::new(false)),

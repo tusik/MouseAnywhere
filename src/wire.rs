@@ -24,6 +24,18 @@ pub struct Screen {
     pub h: i32,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Platform {
+    Windows,
+    Mac,
+}
+
+pub const LOCAL_PLATFORM: Platform = if cfg!(windows) {
+    Platform::Windows
+} else {
+    Platform::Mac
+};
+
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub enum Packet {
     Hello(String, Screen),
@@ -40,10 +52,16 @@ pub enum Packet {
     Data(Vec<u8>),
     End,
     Receipt(bool),
+    FileSync(bool),
+    ClipStart(Id, Vec<(String, u64)>),
+    ClipData(Vec<u8>),
+    ClipFinish(bool),
+    ClipResult(Id, bool),
 }
 
 #[derive(Clone)]
 pub struct Link {
+    pub platform: Option<Platform>,
     pub fast: Sender<Packet>,
     pub normal: Sender<Packet>,
     pub closed: Arc<AtomicBool>,
@@ -116,22 +134,51 @@ fn handshake(stream: &mut TcpStream, host: bool, key: &Key) -> Result<TransportS
 }
 
 type Cipher = Arc<Mutex<TransportState>>;
+fn read_payload<'a>(
+    stream: &mut TcpStream,
+    cipher: &Cipher,
+    encrypted: &mut [u8],
+    plain: &'a mut [u8],
+) -> Result<&'a [u8]> {
+    let n = read_frame(stream, encrypted)?;
+    let len = cipher
+        .lock()
+        .unwrap()
+        .read_message(&encrypted[..n], plain)?;
+    Ok(&plain[..len])
+}
+
 fn receive(
     stream: &mut TcpStream,
     cipher: &Cipher,
     encrypted: &mut [u8],
     plain: &mut [u8],
 ) -> Result<Packet> {
-    let n = read_frame(stream, encrypted)?;
-    let len = cipher
-        .lock()
-        .unwrap()
-        .read_message(&encrypted[..n], plain)?;
-    Ok(postcard::from_bytes(&plain[..len])?)
+    Ok(postcard::from_bytes(read_payload(
+        stream, cipher, encrypted, plain,
+    )?)?)
+}
+
+// Original clients decode only the Hello prefix with postcard::from_bytes.
+// Keep that prefix intact so mixed-version pairs can still use basic features.
+fn decode_hello(bytes: &[u8]) -> Result<(String, Screen, Option<Platform>)> {
+    let (Packet::Hello(name, size), extra) = postcard::take_from_bytes(bytes)? else {
+        return Err("invalid handshake".into());
+    };
+    let platform = if extra.is_empty() {
+        None
+    } else {
+        Some(postcard::from_bytes(extra)?)
+    };
+    Ok((name, size, platform))
 }
 
 fn send(stream: &mut TcpStream, cipher: &Cipher, p: &Packet, buf: &mut [u8]) -> Result<()> {
-    let bytes = postcard::to_allocvec(p)?;
+    let bytes = if matches!(p, Packet::Hello(..)) {
+        postcard::to_allocvec(&(p, LOCAL_PLATFORM))?
+    } else {
+        postcard::to_allocvec(p)?
+    };
     let len = cipher.lock().unwrap().write_message(&bytes, buf)?;
     write_frame(stream, &buf[..len])?;
     Ok(())
@@ -177,10 +224,12 @@ pub fn connect(
         &Packet::Hello(name, size),
         &mut encrypted,
     )?;
-    let Packet::Hello(name, screen) = receive(&mut stream, &cipher, &mut encrypted, &mut plain)?
-    else {
-        return Err("invalid handshake".into());
-    };
+    let (name, screen, platform) = decode_hello(read_payload(
+        &mut stream,
+        &cipher,
+        &mut encrypted,
+        &mut plain,
+    )?)?;
     if name.trim().is_empty()
         || name.len() > 128
         || name.chars().any(char::is_control)
@@ -194,6 +243,7 @@ pub fn connect(
     let (normal, data) = bounded(16);
     let closed = Arc::new(AtomicBool::new(false));
     let link = Link {
+        platform,
         fast,
         normal,
         closed: closed.clone(),
@@ -227,6 +277,16 @@ pub fn connect(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn hello_is_compatible_with_original_clients() {
+        let hello = Packet::Hello("Mac".into(), Screen { w: 800, h: 600 });
+        let old = postcard::to_allocvec(&hello).unwrap();
+        let new = postcard::to_allocvec(&(&hello, Platform::Mac)).unwrap();
+        assert_eq!(decode_hello(&old).unwrap().2, None);
+        assert_eq!(decode_hello(&new).unwrap().2, Some(Platform::Mac));
+        assert_eq!(postcard::from_bytes::<Packet>(&new).unwrap(), hello);
+    }
 
     fn next(rx: &Receiver<Event>) -> Event {
         rx.recv_timeout(Duration::from_secs(5))
@@ -268,6 +328,7 @@ mod tests {
             panic!()
         };
         assert_eq!(name, "客机");
+        assert_eq!(tx.platform, Some(LOCAL_PLATFORM));
         let mut router = Router::new(size);
         router.add(id, remote, tx.clone());
         router.motion(1919, 300, 5, 0);

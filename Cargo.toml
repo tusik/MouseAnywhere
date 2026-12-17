@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-arboard = { version = "3.4", default-features = false }
+arboard = { version = "3.7", default-features = false }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 hex = "0.4"
 local-ip-address = "0.6"
@@ -19,8 +19,13 @@ crossbeam-channel = "0.5"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
-    "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_System_Threading"
+    "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_System_Threading",
+    "Win32_System_DataExchange"
 ] }
+
+[target.'cfg(target_os="macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPasteboard"] }
 
 [profile.dev]
 debug = 0

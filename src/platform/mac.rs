@@ -100,6 +100,19 @@ pub fn screen() -> Screen {
         h: bounds.height as i32,
     }
 }
+pub fn clipboard_revision() -> u64 {
+    objc2::rc::autoreleasepool(|_| {
+        objc2_app_kit::NSPasteboard::generalPasteboard().changeCount() as u64
+    })
+}
+pub fn has_file_list() -> bool {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
+    objc2::rc::autoreleasepool(|_| {
+        NSPasteboard::generalPasteboard()
+            .types()
+            .is_some_and(|types| types.containsObject(unsafe { NSPasteboardTypeFileURL }))
+    })
+}
 pub fn check_receiver_access() -> Result<(), String> {
     if unsafe { CGPreflightPostEventAccess() } {
         Ok(())

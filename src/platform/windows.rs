@@ -30,6 +30,13 @@ pub fn screen() -> Screen {
 pub fn check_receiver_access() -> Result<(), String> {
     Ok(())
 }
+pub fn clipboard_revision() -> u64 {
+    unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() as u64 }
+}
+pub fn has_file_list() -> bool {
+    const CF_HDROP: u32 = 15;
+    unsafe { windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable(CF_HDROP) != 0 }
+}
 
 thread_local! {static ROUTE:RefCell<Option<Shared>>=const {RefCell::new(None)};}
 

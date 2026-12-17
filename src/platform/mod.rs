@@ -18,6 +18,14 @@ pub struct Injector {
 }
 
 impl Injector {
+    pub fn is_paste(&self, p: &Packet) -> bool {
+        let modifiers = if cfg!(target_os = "macos") {
+            &[0x5b, 0x5c][..]
+        } else {
+            &[0x11, 0xa2, 0xa3][..]
+        };
+        matches!(p, Packet::Key(0x56, true)) && modifiers.iter().any(|k| self.held.contains(k))
+    }
     pub fn apply(&mut self, p: Packet, size: Screen) {
         if let Packet::Focus(active) = p {
             self.release();

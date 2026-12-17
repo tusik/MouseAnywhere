@@ -1,4 +1,4 @@
-use crate::wire::{Id, Link, Packet, Screen};
+use crate::wire::{Id, Link, Packet, Screen, LOCAL_PLATFORM};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
@@ -10,6 +10,18 @@ pub const LOCAL: Id = 0;
 pub const PREV: u16 = 0x77; // F8
 pub const NEXT: u16 = 0x78;
 pub const HOME: u16 = 0x79;
+
+// Translate the modifier itself, including key-up, so shifted shortcuts,
+// repeated keys and keyboard layouts remain the target OS's responsibility.
+fn swap_modifier(code: u16) -> u16 {
+    match code {
+        0x11 | 0xa2 => 0x5b, // Ctrl -> left Command
+        0xa3 => 0x5c,
+        0x5b => 0xa2,
+        0x5c => 0xa3,
+        _ => code,
+    }
+}
 struct Device {
     id: Id,
     screen: Screen,
@@ -21,6 +33,8 @@ pub struct Router {
     pub active: Id,
     pub edge: bool,
     pub hotkeys: bool,
+    pub adapt_shortcuts: bool,
+    swap_modifiers: bool,
     pos: (i32, i32),
     last_switch: Option<Instant>,
     local_keys: HashSet<u16>,
@@ -39,6 +53,8 @@ impl Router {
             active: LOCAL,
             edge: true,
             hotkeys: true,
+            adapt_shortcuts: true,
+            swap_modifiers: false,
             pos: (screen.w / 2, screen.h / 2),
             last_switch: None,
             local_keys: HashSet::new(),
@@ -87,6 +103,10 @@ impl Router {
         let Some(link) = &self.devices[self.index()].link else {
             return false;
         };
+        let p = match p {
+            Packet::Key(k, down) if self.swap_modifiers => Packet::Key(swap_modifier(k), down),
+            other => other,
+        };
         if link.dead() || link.fast.try_send(p).is_err() {
             link.close();
             return false;
@@ -118,6 +138,13 @@ impl Router {
             self.transmit(Packet::Focus(false));
         }
         self.active = next.id;
+        // Latch until focus changes, so a settings change cannot strand a held key.
+        self.swap_modifiers = self.adapt_shortcuts
+            && next
+                .link
+                .as_ref()
+                .and_then(|link| link.platform)
+                .is_some_and(|os| os != LOCAL_PLATFORM);
         self.pos = (
             if dir > 0 { 4 } else { screen.w - 5 },
             y.clamp(0, screen.h - 1),
@@ -229,12 +256,48 @@ mod tests {
             1,
             Screen { w: 200, h: 201 },
             Link {
+                platform: None,
                 fast: tx.clone(),
                 normal: tx,
                 closed: Arc::new(AtomicBool::new(false)),
             },
         );
         (r, rx)
+    }
+    #[test]
+    fn cross_platform_copy_paste_and_releases() {
+        use crate::wire::Platform;
+        let other = if LOCAL_PLATFORM == Platform::Windows {
+            Platform::Mac
+        } else {
+            Platform::Windows
+        };
+        for (platform, adapt, swap) in [
+            (Some(other), true, true),
+            (Some(other), false, false),
+            (Some(LOCAL_PLATFORM), true, false),
+            (None, true, false),
+        ] {
+            let (mut r, rx) = setup();
+            r.devices[1].link.as_mut().unwrap().platform = platform;
+            r.adapt_shortcuts = adapt;
+            r.motion(99, 50, 1, 0);
+            rx.try_iter().for_each(drop);
+            for (modifier, target) in [(0xa2, 0x5b), (0xa3, 0x5c), (0x5b, 0xa2), (0x5c, 0xa3)] {
+                for key in [67, 86, 88, 65, 90] {
+                    for (k, down) in [
+                        (modifier, true),
+                        (key, true),
+                        (key, false),
+                        (modifier, false),
+                    ] {
+                        assert!(r.input(Packet::Key(k, down)));
+                        let expected = if swap && k == modifier { target } else { k };
+                        assert_eq!(rx.try_recv().unwrap(), Packet::Key(expected, down));
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn edge_maps_height_and_keyboard_follows() {
@@ -272,6 +335,7 @@ mod tests {
             2,
             Screen { w: 300, h: 301 },
             Link {
+                platform: None,
                 fast: tx.clone(),
                 normal: tx,
                 closed: Arc::new(AtomicBool::new(false)),
