@@ -1,0 +1,351 @@
+use crossbeam_channel::{bounded, Receiver, Sender};
+use serde::{Deserialize, Serialize};
+use snow::{Builder, TransportState};
+use std::{
+    io::{self, Read, Write},
+    net::{Shutdown, TcpStream},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::Duration,
+};
+
+pub const CHUNK: usize = 32 * 1024;
+pub const MAX_TEXT: usize = 48 * 1024;
+pub type Id = u64;
+pub type Key = [u8; 32];
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Screen {
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub enum Packet {
+    Hello(String, Screen),
+    Ping,
+    Focus(bool),
+    Move(i32, i32),
+    Key(u16, bool),
+    Button(u8, bool),
+    Wheel(i32, i32),
+    ClipboardEnabled(bool),
+    Text(String),
+    Offer(String, u64),
+    Accept(bool),
+    Data(Vec<u8>),
+    End,
+    Receipt(bool),
+}
+
+#[derive(Clone)]
+pub struct Link {
+    pub fast: Sender<Packet>,
+    pub normal: Sender<Packet>,
+    pub closed: Arc<AtomicBool>,
+}
+impl Link {
+    pub fn send(&self, p: Packet) -> bool {
+        if self.normal.try_send(p).is_err() {
+            self.close();
+            return false;
+        }
+        true
+    }
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+    pub fn dead(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+}
+
+pub enum Event {
+    Joined(Id, String, Screen, Link),
+    Message(Id, Packet),
+    Left(Id, String),
+    Failed(String),
+}
+
+fn read_frame(stream: &mut TcpStream, buf: &mut [u8]) -> io::Result<usize> {
+    let mut size = [0; 2];
+    stream.read_exact(&mut size)?;
+    let n = u16::from_be_bytes(size) as usize;
+    if n == 0 || n > buf.len() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    stream.read_exact(&mut buf[..n])?;
+    Ok(n)
+}
+
+fn write_frame(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
+    let n = u16::try_from(data.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+    let mut frame = Vec::with_capacity(data.len() + 2);
+    frame.extend_from_slice(&n.to_be_bytes());
+    frame.extend_from_slice(data);
+    stream.write_all(&frame)
+}
+
+fn handshake(stream: &mut TcpStream, host: bool, key: &Key) -> Result<TransportState> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(Duration::from_secs(4)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let builder = Builder::new("Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s".parse()?)
+        .prologue(b"MouseAnywhere/1")
+        .psk(0, key);
+    let mut state = if host {
+        builder.build_responder()?
+    } else {
+        builder.build_initiator()?
+    };
+    let mut buf = [0u8; 128];
+    for _ in 0..2 {
+        if state.is_my_turn() {
+            let n = state.write_message(&[], &mut buf)?;
+            write_frame(stream, &buf[..n])?;
+        } else {
+            let n = read_frame(stream, &mut buf)?;
+            state.read_message(&buf[..n], &mut [])?;
+        }
+    }
+    Ok(state.into_transport_mode()?)
+}
+
+type Cipher = Arc<Mutex<TransportState>>;
+fn receive(
+    stream: &mut TcpStream,
+    cipher: &Cipher,
+    encrypted: &mut [u8],
+    plain: &mut [u8],
+) -> Result<Packet> {
+    let n = read_frame(stream, encrypted)?;
+    let len = cipher
+        .lock()
+        .unwrap()
+        .read_message(&encrypted[..n], plain)?;
+    Ok(postcard::from_bytes(&plain[..len])?)
+}
+
+fn send(stream: &mut TcpStream, cipher: &Cipher, p: &Packet, buf: &mut [u8]) -> Result<()> {
+    let bytes = postcard::to_allocvec(p)?;
+    let len = cipher.lock().unwrap().write_message(&bytes, buf)?;
+    write_frame(stream, &buf[..len])?;
+    Ok(())
+}
+
+fn writer(
+    mut stream: TcpStream,
+    cipher: Cipher,
+    fast: Receiver<Packet>,
+    normal: Receiver<Packet>,
+    closed: Arc<AtomicBool>,
+) {
+    let mut buf = vec![0; 65535];
+    while !closed.load(Ordering::Acquire) {
+        let msg = crossbeam_channel::select_biased! {
+            recv(fast) -> p => p,
+            recv(normal) -> p => p,
+            default(Duration::from_millis(500)) => Ok(Packet::Ping)
+        };
+        let Ok(p) = msg else { break };
+        if send(&mut stream, &cipher, &p, &mut buf).is_err() {
+            break;
+        }
+    }
+    closed.store(true, Ordering::Release);
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+pub fn connect(
+    mut stream: TcpStream,
+    host: bool,
+    key: Key,
+    name: String,
+    size: Screen,
+    events: Sender<Event>,
+) -> Result<()> {
+    let cipher = Arc::new(Mutex::new(handshake(&mut stream, host, &key)?));
+    let mut encrypted = vec![0; 65535];
+    let mut plain = vec![0; 65535];
+    send(
+        &mut stream,
+        &cipher,
+        &Packet::Hello(name, size),
+        &mut encrypted,
+    )?;
+    let Packet::Hello(name, screen) = receive(&mut stream, &cipher, &mut encrypted, &mut plain)?
+    else {
+        return Err("invalid handshake".into());
+    };
+    if name.trim().is_empty()
+        || name.len() > 128
+        || name.chars().any(char::is_control)
+        || !(32..=65536).contains(&screen.w)
+        || !(32..=65536).contains(&screen.h)
+    {
+        return Err("invalid device".into());
+    }
+    let id = rand::random::<Id>().max(1);
+    let (fast, input) = bounded(512);
+    let (normal, data) = bounded(16);
+    let closed = Arc::new(AtomicBool::new(false));
+    let link = Link {
+        fast,
+        normal,
+        closed: closed.clone(),
+    };
+    let output = stream.try_clone()?;
+    let tx_cipher = cipher.clone();
+    thread::spawn(move || writer(output, tx_cipher, input, data, closed));
+    events
+        .send(Event::Joined(id, name, screen, link.clone()))
+        .map_err(|_| "stopped")?;
+    while !link.dead() {
+        match receive(&mut stream, &cipher, &mut encrypted, &mut plain) {
+            Ok(Packet::Ping) => (),
+            Ok(packet) => {
+                if events
+                    .send_timeout(Event::Message(id, packet), Duration::from_secs(1))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    link.close();
+    let _ = events.send(Event::Left(id, "连接已断开".into()));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn next(rx: &Receiver<Event>) -> Event {
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("timed out waiting for peer")
+    }
+
+    #[test]
+    fn live_session_moves_input_and_file_then_closes() {
+        use crate::{router::Router, transfer::Transfer};
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let size = Screen { w: 1920, h: 1080 };
+        let (a, host) = bounded(32);
+        let (b, client) = bounded(32);
+        let server = thread::spawn(move || {
+            connect(
+                socket.accept().unwrap().0,
+                true,
+                [7; 32],
+                "主机".into(),
+                size,
+                a,
+            )
+        });
+        let receiver = thread::spawn(move || {
+            connect(
+                TcpStream::connect(addr).unwrap(),
+                false,
+                [7; 32],
+                "客机".into(),
+                size,
+                b,
+            )
+        });
+        let Event::Joined(id, name, remote, tx) = next(&host) else {
+            panic!()
+        };
+        let Event::Joined(_, _, _, rx) = next(&client) else {
+            panic!()
+        };
+        assert_eq!(name, "客机");
+        let mut router = Router::new(size);
+        router.add(id, remote, tx.clone());
+        router.motion(1919, 300, 5, 0);
+        router.input(Packet::Key(65, true));
+        router.home();
+        for expected in [
+            Packet::Focus(true),
+            Packet::Move(4, 300),
+            Packet::Key(65, true),
+            Packet::Focus(false),
+        ] {
+            let Event::Message(_, msg) = next(&client) else {
+                panic!()
+            };
+            assert_eq!(msg, expected);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("example.bin");
+        let saved = temp.path().join("saved.bin");
+        let bytes = vec![0xff; CHUNK * 2 + 1];
+        std::fs::write(&original, &bytes).unwrap();
+        let mut sender = Transfer::default();
+        let mut target = Transfer::default();
+        sender.offer(&original, &rx);
+        let Event::Message(_, offer) = next(&host) else {
+            panic!()
+        };
+        target.receive(offer, &tx);
+        target.answer(Some(saved.clone()), &tx);
+        let Event::Message(_, accept) = next(&client) else {
+            panic!()
+        };
+        sender.receive(accept, &rx);
+        sender.pump(&rx);
+        for _ in 0..4 {
+            let Event::Message(_, packet) = next(&host) else {
+                panic!()
+            };
+            target.receive(packet, &tx);
+        }
+        let Event::Message(_, receipt) = next(&client) else {
+            panic!()
+        };
+        assert_eq!(receipt, Packet::Receipt(true));
+        assert_eq!(std::fs::read(saved).unwrap(), bytes);
+        rx.close();
+        assert!(matches!(next(&host), Event::Left(..)));
+        server.join().unwrap().unwrap();
+        receiver.join().unwrap().unwrap();
+    }
+    #[test]
+    fn authenticated_roundtrip_and_wrong_key() {
+        for valid in [true, false] {
+            let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = socket.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let mut s = socket.accept().unwrap().0;
+                let Ok(state) = handshake(&mut s, true, &[1; 32]) else {
+                    return false;
+                };
+                let cipher = Arc::new(Mutex::new(state));
+                let p = receive(&mut s, &cipher, &mut [0; 100], &mut [0; 100]).unwrap();
+                send(&mut s, &cipher, &p, &mut [0; 100]).unwrap();
+                true
+            });
+            let mut s = TcpStream::connect(addr).unwrap();
+            let state = handshake(&mut s, false, &[if valid { 1 } else { 2 }; 32]);
+            assert_eq!(state.is_ok(), valid);
+            if let Ok(state) = state {
+                let cipher = Arc::new(Mutex::new(state));
+                let packet = Packet::Text("你好".into());
+                send(&mut s, &cipher, &packet, &mut [0; 100]).unwrap();
+                assert_eq!(
+                    receive(&mut s, &cipher, &mut [0; 100], &mut [0; 100]).unwrap(),
+                    packet
+                );
+            }
+            assert_eq!(server.join().unwrap(), valid);
+        }
+    }
+}
