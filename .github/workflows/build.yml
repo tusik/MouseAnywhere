@@ -1,0 +1,30 @@
+name: Desktop
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: rustup default stable
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - if: runner.os == 'Windows'
+        run: cargo build --locked --release
+      - if: runner.os == 'macOS'
+        run: sh scripts/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MouseAnywhere-${{ runner.os }}
+          if-no-files-found: error
+          path: |
+            target/release/mouse-anywhere.exe
+            target/release/MouseAnywhere-macOS.zip

@@ -27,8 +27,8 @@ pub fn screen() -> Screen {
         }
     }
 }
-pub fn can_inject() -> bool {
-    true
+pub fn check_receiver_access() -> Result<(), String> {
+    Ok(())
 }
 
 thread_local! {static ROUTE:RefCell<Option<Shared>>=const {RefCell::new(None)};}

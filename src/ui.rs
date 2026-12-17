@@ -33,6 +33,8 @@ pub struct App {
     selected: Id,
     error: String,
     copied: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    access: Option<crate::platform::AccessReport>,
 }
 
 fn setup(ctx: &Context) {
@@ -207,10 +209,16 @@ impl App {
             selected: LOCAL,
             error: String::new(),
             copied: None,
+            #[cfg(target_os = "macos")]
+            access: None,
         }
     }
     fn start(&mut self) -> Result<(), String> {
         self.session = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.access = None;
+        }
         let name = self.name.trim().to_owned();
         if name.is_empty() || name.chars().any(char::is_control) {
             return Err("请输入电脑名称".into());
@@ -431,6 +439,10 @@ impl App {
                             .clicked()
                         {
                             self.host = host;
+                            #[cfg(target_os = "macos")]
+                            {
+                                self.access = None;
+                            }
                             self.error.clear();
                             self.session = None;
                         }
@@ -543,7 +555,60 @@ impl App {
             } else if !running && self.session.is_some() {
                 ui.colored_label(RED, &view.status);
             }
+            #[cfg(target_os = "macos")]
+            if !running {
+                self.permissions(ui);
+            }
         });
+    }
+
+    #[cfg(target_os = "macos")]
+    fn permissions(&mut self, ui: &mut Ui) {
+        use crate::platform;
+        let mut refresh = ui.button("检查权限").clicked();
+        if let Some(report) = &self.access {
+            let status = |allowed| if allowed { "通过" } else { "未通过" };
+            note(
+                ui,
+                format!(
+                    "键鼠控制 {}  ·  辅助功能 {}",
+                    status(report.post),
+                    status(report.accessibility)
+                ),
+            );
+            if let Some(listen) = report.listen {
+                note(
+                    ui,
+                    format!("输入监控 {}  ·  主控以实际监听结果为准", status(listen)),
+                );
+            } else if report.post {
+                ui.colored_label(TEAL, "接收端所需权限已通过，可以连接主控机。");
+            } else if report.accessibility {
+                note(ui, "辅助功能已开启，但 macOS 尚未允许本程序发送键鼠事件。");
+            }
+            ui.add(Label::new(format!("正在运行\n{}", report.executable.display())).wrap());
+            if !report.post && report.executable.ends_with("Contents/MacOS/MouseAnywhere") {
+                note(
+                    ui,
+                    "若开关已开启仍失败，请退出应用，移除旧授权，重新添加上述路径对应的 .app。",
+                );
+            } else if !report.post {
+                note(
+                    ui,
+                    "当前直接运行了可执行文件。建议从访达打开已授权的 MouseAnywhere.app。",
+                );
+            }
+            if !report.post && ui.button("向系统申请键鼠控制权限").clicked() {
+                platform::request_post_access();
+                refresh = true;
+            }
+        }
+        if refresh {
+            self.access = Some(platform::access_report(self.host));
+            if self.session.as_ref().is_some_and(|s| !s.running()) {
+                self.session = None;
+            }
+        }
     }
 
     fn options(&mut self, ui: &mut Ui, view: &View) {

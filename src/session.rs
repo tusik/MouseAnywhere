@@ -344,8 +344,9 @@ fn run(
     view: &Mutex<View>,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    if !platform::can_inject() {
-        return Err("请在 macOS 隐私与安全性中开启辅助功能权限，重启后再试".into());
+    // Only the receiver posts events. The controller tests its actual event tap in capture().
+    if config.host.is_some() {
+        platform::check_receiver_access()?;
     }
     let size = platform::screen();
     let router = Arc::new(Mutex::new(Router::new(size)));

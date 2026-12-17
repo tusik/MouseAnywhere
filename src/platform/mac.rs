@@ -30,6 +30,9 @@ type Callback = unsafe extern "C" fn(Ref, u32, Ref, Ref) -> Ref;
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn CGPreflightPostEventAccess() -> bool;
+    fn CGRequestPostEventAccess() -> bool;
+    fn CGPreflightListenEventAccess() -> bool;
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> Rect;
     fn CGWarpMouseCursorPosition(pt: Point) -> i32;
@@ -97,8 +100,37 @@ pub fn screen() -> Screen {
         h: bounds.height as i32,
     }
 }
-pub fn can_inject() -> bool {
-    unsafe { AXIsProcessTrusted() }
+pub fn check_receiver_access() -> Result<(), String> {
+    if unsafe { CGPreflightPostEventAccess() } {
+        Ok(())
+    } else {
+        Err("macOS 未允许当前程序发送键鼠事件。请点「检查权限」核对程序路径和控制权限，再重试连接。".into())
+    }
+}
+
+// Only call the prompt API in response to the user's explicit request.
+pub fn request_post_access() {
+    unsafe {
+        if !CGPreflightPostEventAccess() {
+            CGRequestPostEventAccess();
+        }
+    }
+}
+
+pub struct AccessReport {
+    pub accessibility: bool,
+    pub post: bool,
+    pub listen: Option<bool>,
+    pub executable: std::path::PathBuf,
+}
+
+pub fn access_report(controller: bool) -> AccessReport {
+    AccessReport {
+        accessibility: unsafe { AXIsProcessTrusted() },
+        post: unsafe { CGPreflightPostEventAccess() },
+        listen: controller.then(|| unsafe { CGPreflightListenEventAccess() }),
+        executable: std::env::current_exe().unwrap_or_default(),
+    }
 }
 struct Context {
     router: Shared,
@@ -169,7 +201,14 @@ pub fn capture(router: Shared, stop: Arc<AtomicBool>) -> Result<(), String> {
             .fold(0u64, |acc, k| acc | (1u64 << k));
         ctx.tap = CGEventTapCreate(1, 0, 0, mask, callback, (&mut ctx as *mut Context).cast());
         if ctx.tap.is_null() {
-            return Err("请在系统设置中允许辅助功能和输入监控，再重新启动".into());
+            let reason = if !CGPreflightPostEventAccess() {
+                "当前程序未获键鼠控制权限，请点「检查权限」核对程序路径。"
+            } else if !CGPreflightListenEventAccess() {
+                "键鼠控制权限已通过，请核对「输入监控」并重启应用。"
+            } else {
+                "系统权限预检已通过，请在已登录且未锁屏的桌面重试。"
+            };
+            return Err(format!("无法创建键鼠监听。{reason}"));
         }
         let source = CFMachPortCreateRunLoopSource(null_mut(), ctx.tap, 0);
         if source.is_null() {

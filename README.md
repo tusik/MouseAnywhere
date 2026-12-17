@@ -34,6 +34,20 @@
 - 会话使用 Noise NNpsk0、X25519 和 ChaChaPoly，配对密钥由随机数生成。所有接收机共用本次会话密钥，不提供逐台身份验证。密钥泄露时立即停止共享并重新配对。仅建议在可信局域网使用，请勿将端口转发至公网。
 - 每台电脑暂按一块主显示器处理，仅支持左右排列。改变分辨率或缩放后请重新连接。键盘按常见虚拟键映射，Windows 徽标键对应 Command，Alt 对应 Option，Ctrl 对应 Control。输入法由目标系统处理。媒体键、特殊布局和系统保留组合键可能不一致。
 
+### macOS 已开启辅助功能，仍然提示需要权限
+
+1. 在「加入主控机」页面点 **检查权限**。接收端只看 **键鼠控制** 的结果。此项通过就可以重新连接，无需开启输入监控。若尚未通过，可以点 **向系统申请键鼠控制权限**，完成授权后再点 **检查权限**。
+2. 对照「正在运行」里的路径确认是哪一份 `MouseAnywhere.app`。如果有多个副本，退出所有副本，将要使用的那份放在固定位置，例如「应用程序」文件夹。
+3. 在 **系统设置 → 隐私与安全性 → 辅助功能** 用减号移除旧的 MouseAnywhere 条目，用加号重新添加实际要打开的那份应用，打开开关。通过访达打开同一份应用并重新检查。
+4. 如果仍然失败，完全退出应用。可以在终端执行以下两条命令，只清除此应用在当前用户下的辅助功能和事件发送授权。之后重新执行第 3 步。
+
+```sh
+tccutil reset Accessibility local.mouseanywhere.desktop
+tccutil reset PostEvent local.mouseanywhere.desktop
+```
+
+上述重置操作仅适用于本项目默认的应用标识。可参考 [Apple 的权限重置说明](https://developer.apple.com/documentation/xcode/resetting-access-to-protected-resources-in-macos)。
+
 ## 从源码运行
 
 安装 Rust stable。Windows 需 MSVC C++ 工具链及 Windows SDK，macOS 需 Xcode Command Line Tools。
@@ -48,7 +62,12 @@ Windows 可执行文件位于 `target/release/mouse-anywhere.exe`。在 Mac 上�
 sh scripts/package-macos.sh
 ```
 
-输出位于 `target/release/MouseAnywhere.app` 和 `target/release/MouseAnywhere-macOS.zip`。打包脚本仅执行本地临时签名，未使用开发者证书或公证服务。仓库包含 Windows 和 macOS 的 GitHub Actions 工作流。
+输出位于 `target/release/MouseAnywhere.app` 和 `target/release/MouseAnywhere-macOS.zip`。打包脚本默认使用本地临时签名。代码变动后重新打包可能需要重新授权，原因见 [Apple 对临时签名身份的说明](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements)。若本机有 Apple 开发签名证书，可指定同一签名身份重复构建。脚本不会自动选择证书或提交公证。
+
+```sh
+security find-identity -v -p codesigning
+MOUSEANYWHERE_SIGN_IDENTITY="替换为上述输出中开发证书的 SHA-1 值" sh scripts/package-macos.sh
+```
 
 ## 验证
 
