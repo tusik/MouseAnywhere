@@ -9,9 +9,12 @@ mod transfer;
 mod ui;
 mod wire;
 
+const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
+            .with_title(format!("MouseAnywhere {VERSION}"))
             .with_inner_size([958.0, 724.0])
             .with_min_inner_size([856.0, 610.0]),
         ..Default::default()

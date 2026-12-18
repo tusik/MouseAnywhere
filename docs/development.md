@@ -4,7 +4,7 @@
 
 ## 从源码构建
 
-安装 [Rust stable](https://rustup.rs/)。Windows 还需要 MSVC C++ 工具链和 Windows SDK，macOS 需要 Xcode Command Line Tools。
+安装 [Rust stable](https://rustup.rs/)。Windows 还需要 MSVC C++ 工具链和 Windows SDK，macOS 打包需要 Xcode Command Line Tools 和 Python 3。
 
 ```sh
 git clone https://github.com/tusik/MouseAnywhere.git
@@ -19,6 +19,14 @@ sh scripts/package-macos.sh
 ```
 
 输出为 `target/release/MouseAnywhere.app` 和 `target/release/MouseAnywhere-macOS.zip`。
+
+### 更新版本
+
+只需修改 [Cargo.toml](../Cargo.toml) 中 `[package]` 下的 `version`，使用三段数字，不加 `v` 前缀。重新构建后，窗口标题、应用顶部、macOS 版本号和构建号都会使用这个版本。
+
+macOS 打包脚本和 GitHub Actions 会在构建前同步项目在 `Cargo.lock` 中的版本。若在本地直接运行带 `--locked` 的命令，改版后先执行一次 `cargo update -p mouse-anywhere`，将自动更新的 `Cargo.lock` 一并提交。
+
+推送到 `master` 后，两个平台都构建成功时，GitHub 会用 `v` 加版本号创建 Release。已发布的同名版本不会被覆盖。
 
 ### macOS 开发签名
 

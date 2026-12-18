@@ -370,6 +370,7 @@ impl App {
             ui.painter().rect_filled(r, 11, TEAL);
             cursor(ui.painter(), r.min + vec2(9., 8.), 1.1, WHITE);
             ui.label(text("MouseAnywhere", 23., INK).strong());
+            ui.label(text(crate::VERSION, 14., MUTED));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 Frame::new()
                     .corner_radius(20)
