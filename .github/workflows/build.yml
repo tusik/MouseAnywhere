@@ -34,8 +34,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    concurrency: release-${{ github.sha }}
+    concurrency: release-master
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: MouseAnywhere-*
@@ -50,10 +53,17 @@ jobs:
           set -euo pipefail
           test -f dist/mouse-anywhere.exe
           test -f dist/MouseAnywhere-macOS.zip
-          tag="build-$GITHUB_SHA"
-          if ! gh release view "$tag" > /dev/null 2>&1; then
-            gh release create "$tag" --target "$GITHUB_SHA" --title "Build ${GITHUB_SHA:0:7}" --notes "Automated build for commit $GITHUB_SHA" --draft
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          tag="v$version"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "Release $tag already exists. Keeping its original files."
+            exit 0
           fi
-          gh release upload "$tag" dist/mouse-anywhere.exe dist/MouseAnywhere-macOS.zip --clobber
-          gh release edit "$tag" --draft=false
-          
+          gh release create "$tag" dist/mouse-anywhere.exe dist/MouseAnywhere-macOS.zip \
+            --target "$GITHUB_SHA" --title "MouseAnywhere $tag" \
+            --notes "用一套键鼠控制同一局域网里的 Windows 和 Mac，支持跨屏切换、剪贴板同步和文件传输。
+
+          - Windows 下载 \`mouse-anywhere.exe\`，直接运行。
+          - macOS 下载 \`MouseAnywhere-macOS.zip\`，解压后把应用移到「应用程序」。
+
+          [查看使用说明](https://github.com/$GH_REPO/blob/$tag/README.md#快速开始)"

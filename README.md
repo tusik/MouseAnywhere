@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/tusik/MouseAnywhere/releases/latest"><img src="https://img.shields.io/github/v/release/tusik/MouseAnywhere?label=version&amp;color=006f64" alt="MouseAnywhere v0.1.0"></a>
   <a href="https://github.com/tusik/MouseAnywhere/actions/workflows/build.yml"><img src="https://github.com/tusik/MouseAnywhere/actions/workflows/build.yml/badge.svg?branch=master" alt="Windows 与 macOS 构建状态"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-006f64" alt="MIT License"></a>
 </p>
