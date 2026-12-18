@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="288" viewBox="0 0 1280 288" role="img" aria-labelledby="title desc">
+  <title id="title">MouseAnywhere</title>
+  <desc id="desc">一套键鼠，控制多台电脑。鼠标指针从显示器移到旁边的笔记本。</desc>
+  <defs>
+    <linearGradient id="back" x2="1" y2=".32">
+      <stop stop-color="#102434"/>
+      <stop offset=".62" stop-color="#0d3440"/>
+      <stop offset="1" stop-color="#07534f"/>
+    </linearGradient>
+    <linearGradient id="icon" x1=".1" x2=".8" y2="1">
+      <stop stop-color="#21cfb2"/>
+      <stop offset="1" stop-color="#008073"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#14877f"/>
+      <stop offset="1" stop-color="#164454"/>
+    </linearGradient>
+    <linearGradient id="edge" x2=".6" y2="1">
+      <stop stop-color="#d1fff8"/>
+      <stop offset="1" stop-color="#69d1c2"/>
+    </linearGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1.25" fill="#80f2dc" opacity=".24"/>
+    </pattern>
+    <clipPath id="frame"><rect width="1280" height="288" rx="28"/></clipPath>
+  </defs>
+
+  <g clip-path="url(#frame)">
+    <rect width="1280" height="288" fill="url(#back)"/>
+    <path d="M660 288 809 0h471v288Z" fill="url(#dots)"/>
+    <g fill="none" stroke="#57e8c8" stroke-opacity=".11">
+      <circle cx="995" cy="145" r="250"/>
+      <circle cx="995" cy="145" r="207"/>
+      <circle cx="995" cy="145" r="164"/>
+    </g>
+  </g>
+
+  <!-- The cursor follows the shape drawn by cursor() in src/ui.rs. -->
+  <g transform="translate(65 82)">
+    <rect width="124" height="124" rx="35" fill="url(#icon)" stroke="#7dffdc" stroke-opacity=".5" stroke-width="2"/>
+    <path transform="translate(31 27) scale(3.55)" d="M0 0 4 19 8 13 14 20 17 17 11 10 18 8Z" fill="white" stroke="white" stroke-width=".6" stroke-linejoin="round"/>
+  </g>
+  <text x="219" y="147" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-weight="700" font-size="67" textLength="496" lengthAdjust="spacingAndGlyphs" letter-spacing="-2.4" fill="#f6ffff">Mouse<tspan fill="#6af1d4">Anywhere</tspan></text>
+  <text x="223" y="198" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-weight="500" font-size="30" letter-spacing="2" fill="#d2edea">一套键鼠，控制多台电脑</text>
+
+  <!-- Desktop and laptop share one pointer trail. -->
+  <g stroke-linejoin="round">
+    <path d="M880 194h34l5 27h-44Z" fill="#72c5c1"/>
+    <rect x="847" y="220" width="100" height="7" rx="3.5" fill="#b4e6e0"/>
+    <rect x="782" y="55" width="230" height="143" rx="14" fill="#0c2936" stroke="url(#edge)" stroke-width="4"/>
+    <rect x="791" y="64" width="212" height="125" rx="7" fill="url(#glass)"/>
+    <path d="M791 157 Q857 173 917 117 T1003 91V182Q1003 189 996 189H798Q791 189 791 182Z" fill="#24d6bb" opacity=".18"/>
+    <path d="M791 178 Q860 130 929 157 T1003 150V182Q1003 189 996 189H798Q791 189 791 182Z" fill="#4ae6bf" opacity=".21"/>
+    <rect x="1037" y="107" width="165" height="111" rx="10" fill="#0c2936" stroke="url(#edge)" stroke-width="4"/>
+    <rect x="1045" y="115" width="149" height="95" rx="4" fill="url(#glass)"/>
+    <path d="M1045 193 Q1084 199 1122 166 T1194 144V206Q1194 210 1190 210H1049Q1045 210 1045 206Z" fill="#41ebc8" opacity=".23"/>
+    <path d="M1020 216H1219Q1216 228 1203 228H1036Q1023 228 1020 216Z" fill="#b9eee4"/>
+    <path d="M1099 216H1140L1136 220H1103Z" fill="#5ca4a3"/>
+    <path d="M854 119C914 35 996 212 1105 153" fill="none" stroke="#e5fff4" stroke-width="3.8" stroke-dasharray="3 10" stroke-linecap="round"/>
+    <circle cx="854" cy="119" r="6" fill="#79ffdd" stroke="#ecfff6" stroke-width="2"/>
+    <path transform="translate(1111 146) scale(2.05)" d="M0 0 4 19 8 13 14 20 17 17 11 10 18 8Z" fill="#fff" stroke="#10464a" stroke-width="1.2"/>
+  </g>
+</svg>

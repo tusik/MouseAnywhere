@@ -2,6 +2,7 @@
 name = "mouse-anywhere"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 
 [dependencies]
 arboard = { version = "3.7", default-features = false }

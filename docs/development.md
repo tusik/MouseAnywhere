@@ -1,0 +1,71 @@
+# MouseAnywhere 开发指南
+
+[返回首页](../README.md) · [从源码构建](#从源码构建) · [参与贡献](#参与贡献) · [代码导览](#代码导览) · [双机测试清单](#双机测试清单)
+
+## 从源码构建
+
+安装 [Rust stable](https://rustup.rs/)。Windows 还需要 MSVC C++ 工具链和 Windows SDK，macOS 需要 Xcode Command Line Tools。
+
+```sh
+git clone https://github.com/tusik/MouseAnywhere.git
+cd MouseAnywhere
+cargo build --release --locked
+```
+
+开发时可用 `cargo run --release --locked` 直接启动。Windows 可执行文件位于 `target/release/mouse-anywhere.exe`。在 macOS 上，建议使用打包脚本生成适用于本机架构的应用，方便从访达启动和管理授权。
+
+```sh
+sh scripts/package-macos.sh
+```
+
+输出为 `target/release/MouseAnywhere.app` 和 `target/release/MouseAnywhere-macOS.zip`。
+
+### macOS 开发签名
+
+脚本默认使用临时签名，重新构建后可能需要重新授权，详见 [Apple 对临时签名身份的说明](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements)。如果本机有 Apple 开发签名证书，可指定固定的签名身份。脚本不会自动选择证书或提交公证。
+
+```sh
+security find-identity -v -p codesigning
+MOUSEANYWHERE_SIGN_IDENTITY="替换为上述输出中开发证书的 SHA-1 值" sh scripts/package-macos.sh
+```
+
+## 参与贡献
+
+欢迎通过 [Issues](https://github.com/tusik/MouseAnywhere/issues) 反馈问题，也欢迎提交 Pull Request。报告问题时，请注明哪台电脑是主控机、两端的系统和应用版本、复现步骤及实际结果。请先遮盖截图中的配对密钥、地址和剪贴板内容。
+
+提交代码前，可在 Windows 或 macOS 上运行与 [GitHub Actions](../.github/workflows/build.yml) 相同的检查。
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+自动化测试使用模拟键鼠消息，覆盖焦点切换、断线回退、剪贴板协商、文件保存和加密 TCP 回环，不会向真实桌面注入输入。
+
+### 代码导览
+
+| 文件 | 职责 |
+| --- | --- |
+| [`src/ui.rs`](../src/ui.rs) | 中文界面、设备排列、配对和文件选择 |
+| [`src/settings.rs`](../src/settings.rs) | 用户配置文件、设备标识和系统凭据存储 |
+| [`src/session.rs`](../src/session.rs) | 会话管理、剪贴板协商和转发 |
+| [`src/clipboard.rs`](../src/clipboard.rs) | 系统剪贴板变更、文件分块传输和临时缓存 |
+| [`src/router.rs`](../src/router.rs) | 焦点、边缘判断、坐标换算和快捷键 |
+| [`src/platform/`](../src/platform/) | Windows 低级输入钩子、macOS Quartz 事件和输入释放 |
+| [`src/wire.rs`](../src/wire.rs) | 加密握手、消息帧、心跳和优先队列 |
+| [`src/transfer.rs`](../src/transfer.rs) | 文件请求、分块传输和临时文件提交 |
+
+### 双机测试清单
+
+在两台电脑上各打开一个空白文本编辑器，轮流用 Windows 和 Mac 作为主控机，检查以下操作。涉及多台接收机时，再连接一台电脑。
+
+- [ ] 分别将接收机放在本机的左、右、上、下方，测试不同分辨率之间的往返定位。
+- [ ] 设置 25% 至 75% 的触发范围，验证边缘中间可以穿屏、两端不会误切换。恢复整条边后测试四角。
+- [ ] 把本机右边连到接收机上边，验证双向穿屏。断开接收机，确认该边不会切到其他设备，重连后无需重新指定。
+- [ ] 改动屏幕排列、触发范围及各项开关，退出并重启两端，以不同顺序连接接收机，核对布局、开关和配对信息。
+- [ ] 用 F8、F9、F10 切换，验证输入只到当前设备。检查单击、右键、中键、拖动、滚轮、修饰键及中文输入法。
+- [ ] 双端开启同步，分别复制中文和多行文本。关闭一端后确认后续文本不再同步。
+- [ ] 开启文件剪贴板，分别在访达和资源管理器复制多个文件，等待就绪后在对端粘贴。测试重复制同一路径、关闭单端开关及传输中断。
+- [ ] 双向传输空文件和大文件，比较源文件和目标文件的 SHA-256。验证拒绝、重名与中断不会覆盖已有文件。
+- [ ] 在接收机按住 Shift 时断网，确认主控机恢复控制、接收机释放按键。重连后确认同一按键可以正常使用。
