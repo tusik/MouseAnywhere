@@ -3,6 +3,7 @@
 mod clipboard;
 mod discovery;
 mod i18n;
+mod keystore;
 mod platform;
 mod router;
 mod session;

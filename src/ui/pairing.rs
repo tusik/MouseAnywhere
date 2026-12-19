@@ -67,6 +67,13 @@ impl App {
 
     pub(super) fn nearby(&mut self, ui: &mut Ui) {
         let lang = self.locale;
+        let method_for = |r: &crate::wire::pairing::Record| {
+            if self.hub.can_resume(r.ticket) {
+                Method::Resume(r.ticket)
+            } else {
+                Method::Pair(Some(r.device))
+            }
+        };
         let mut hosts: Vec<_> = self
             .discovery
             .as_ref()
@@ -82,15 +89,16 @@ impl App {
                 (
                     h.name.clone(),
                     h.ip,
-                    saved.map_or(Method::Pair(Some(h.device)), |r| Method::Resume(r.ticket)),
+                    saved.map_or(Method::Pair(Some(h.device)), method_for),
                     true,
                 )
             })
             .collect();
         for r in self.prefs.pairs.iter().filter(|r| !r.local_host) {
             if let IpAddr::V4(ip) = r.ip {
-                if !hosts.iter().any(|h| h.2 == Method::Resume(r.ticket)) {
-                    hosts.push((r.name.clone(), ip, Method::Resume(r.ticket), false));
+                let method = method_for(r);
+                if !hosts.iter().any(|h| h.2 == method) {
+                    hosts.push((r.name.clone(), ip, method, false));
                 }
             }
         }
@@ -117,7 +125,10 @@ impl App {
         });
         for (name, ip, method, nearby) in hosts {
             let saved = matches!(method, Method::Resume(_));
-            let label = if saved {
+            let needs_pairing = matches!(method, Method::Pair(Some(device)) if self.prefs.pairs.iter().any(|r| !r.local_host && r.device == device));
+            let label = if needs_pairing {
+                lang.text("重新配对", "Re-pair")
+            } else if saved {
                 lang.text("连接", "Connect")
             } else {
                 lang.text("加入", "Join")
@@ -173,7 +184,9 @@ impl App {
             let online = self.hub.online(r.ticket);
             ui.push_id(r.ticket, |ui| {
                 ui.horizontal(|ui| {
-                    let status = if online {
+                    let status = if !self.hub.can_resume(r.ticket) {
+                        lang.text("需重新配对", "Pair again")
+                    } else if online {
                         lang.text("●  在线", "●  Online")
                     } else {
                         lang.text("●  离线", "●  Offline")

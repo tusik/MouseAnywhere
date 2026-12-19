@@ -2,6 +2,7 @@
 //! per-device PSK. Both new and returning peers then use the normal Noise link.
 use super::Cipher;
 use super::{handshake_with_first, read_frame, write_frame, DeviceId, Key, Result};
+use crate::keystore::{KeyStore, Slot};
 use crypto_provider_rustcrypto::RustCrypto;
 use rand::random;
 use serde::{Deserialize, Serialize};
@@ -45,37 +46,15 @@ pub struct Record {
 }
 
 impl Record {
-    #[cfg(not(test))]
-    fn entry(&self) -> keyring::Result<keyring::Entry> {
-        let account = format!(
-            "pair-{}-{}",
-            hex::encode(self.device),
-            hex::encode(self.ticket)
-        );
-        keyring::Entry::new("local.mouseanywhere.desktop", &account)
-    }
-
-    #[cfg(test)]
-    fn entry(&self) -> keyring::Result<Arc<keyring::Entry>> {
-        use std::sync::LazyLock;
-        type Store = HashMap<(DeviceId, DeviceId), Arc<keyring::Entry>>;
-        static STORE: LazyLock<Mutex<Store>> = LazyLock::new(Mutex::default);
-        let mut store = STORE.lock().unwrap();
-        Ok(store
-            .entry((self.device, self.ticket))
-            .or_insert_with(|| {
-                Arc::new(keyring::Entry::new_with_credential(Box::<
-                    keyring::mock::MockCredential,
-                >::default(
-                )))
-            })
-            .clone())
+    fn slot(&self) -> Slot {
+        Slot::Pair(self.device, self.ticket)
     }
 }
 
 struct Trusted {
     record: Record,
     key: Option<Key>,
+    pending_write: bool,
     connection: Weak<AtomicBool>,
 }
 
@@ -96,30 +75,30 @@ struct State {
     prompt: Option<Prompt>,
     peers: HashMap<DeviceId, Trusted>,
     dirty: bool,
-    storage_error: bool,
+    store: KeyStore,
+    pending_removals: Vec<Slot>,
 }
 
 #[derive(Clone, Default)]
 pub struct Hub(Arc<Mutex<State>>);
 
 impl Hub {
-    pub fn load(records: &[Record], enabled: bool) -> Self {
+    pub fn load(store: &KeyStore, records: &[Record], enabled: bool) -> Self {
         let mut state = State {
+            store: store.clone(),
             enabled,
             ..State::default()
         };
         for record in records {
-            let key = record
-                .entry()
-                .and_then(|e| e.get_password())
-                .ok()
-                .and_then(|s| crate::settings::parse_key(&s));
-            state.storage_error |= key.is_none();
+            // Keep old metadata for device management, but never attempt to
+            // reconnect without a local key. The user can pair again instead.
+            let key = store.read(record.slot()).ok().flatten();
             state.peers.insert(
                 record.ticket,
                 Trusted {
                     record: record.clone(),
                     key,
+                    pending_write: false,
                     connection: Weak::new(),
                 },
             );
@@ -133,7 +112,28 @@ impl Hub {
             *records = state.peers.values().map(|p| p.record.clone()).collect();
             records.sort_by(|a, b| a.name.cmp(&b.name).then(a.ticket.cmp(&b.ticket)));
         }
-        state.storage_error
+        let State {
+            store,
+            peers,
+            pending_removals,
+            ..
+        } = &mut *state;
+        pending_removals.retain(|&slot| store.remove(slot).is_err());
+        for peer in peers.values_mut().filter(|p| p.pending_write) {
+            if let Some(key) = &peer.key {
+                peer.pending_write = store.write(peer.record.slot(), key).is_err();
+            }
+        }
+        !pending_removals.is_empty() || peers.values().any(|p| p.pending_write)
+    }
+
+    pub fn can_resume(&self, ticket: DeviceId) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .peers
+            .get(&ticket)
+            .is_some_and(|p| p.key.is_some())
     }
 
     pub fn enable(&self, enabled: bool) {
@@ -163,10 +163,9 @@ impl Hub {
         if forget {
             if let Some(peer) = state.peers.remove(&ticket) {
                 state.dirty = true;
-                drop(state);
-                let result = peer.record.entry().and_then(|e| e.delete_credential());
-                if !matches!(result, Ok(()) | Err(keyring::Error::NoEntry)) {
-                    self.0.lock().unwrap().storage_error = true;
+                let slot = peer.record.slot();
+                if state.store.remove(slot).is_err() {
+                    state.pending_removals.push(slot);
                 }
             }
         }
@@ -220,18 +219,22 @@ impl Verified {
             }
             record.name = name.to_owned();
             let mut state = auth.hub.0.lock().unwrap();
-            if new {
+            let pending_write = if new {
                 if state.peers.contains_key(&record.ticket)
                     || state.peers.values().any(|p| {
-                        p.record.device == record.device && p.record.local_host == auth.host
+                        p.key.is_some()
+                            && p.record.device == record.device
+                            && p.record.local_host == auth.host
                     })
                 {
                     return Err("already paired".into());
                 }
-                state.storage_error |= record
-                    .entry()
-                    .and_then(|entry| entry.set_password(&hex::encode(key)))
-                    .is_err();
+                // Replace a missing legacy grant only after both sides
+                // confirm a fresh code and authenticate this connection.
+                state.peers.retain(|_, p| {
+                    p.record.device != record.device || p.record.local_host != auth.host
+                });
+                state.store.write(record.slot(), &key).is_err()
             } else {
                 let peer = state.peers.get(&record.ticket).ok_or("revoked")?;
                 if peer
@@ -241,13 +244,15 @@ impl Verified {
                 {
                     return Err("already online".into());
                 }
-            }
+                peer.pending_write
+            };
             state.dirty = true;
             state.peers.insert(
                 record.ticket,
                 Trusted {
                     record,
                     key: Some(key),
+                    pending_write,
                     connection: Arc::downgrade(closed),
                 },
             );
@@ -367,10 +372,9 @@ impl Auth {
             if state.prompt.is_some()
                 || (self.host && !state.enabled)
                 || self.stop.load(Ordering::Acquire)
-                || state
-                    .peers
-                    .values()
-                    .any(|p| p.record.local_host == self.host && p.record.device == device)
+                || state.peers.values().any(|p| {
+                    p.key.is_some() && p.record.local_host == self.host && p.record.device == device
+                })
             {
                 return Err("busy or already paired".into());
             }
@@ -564,8 +568,11 @@ mod tests {
 
     #[test]
     fn approvals_resume_and_revocation() {
-        let a = Hub::load(&[], true);
-        let b = Hub::default();
+        let dir = tempfile::tempdir().unwrap();
+        let server = KeyStore::new(Some(&dir.path().join("server/settings.json")));
+        let client_store = KeyStore::new(Some(&dir.path().join("client/settings.json")));
+        let a = Hub::load(&server, &[], true);
+        let b = Hub::load(&client_store, &[], false);
         let (host, client) = session(&a, &b, Method::Pair(Some([1; 16])), 2);
         let pa = wait_for_prompt(&a);
         let pb = wait_for_prompt(&b);
@@ -595,18 +602,19 @@ mod tests {
         assert!(host.task.join().unwrap() && client.task.join().unwrap());
         let mut client_records = Vec::new();
         assert!(!b.sync(&mut client_records));
-        let a = Hub::load(&records, false);
-        let b = Hub::load(&client_records, false);
+        let a = Hub::load(&server, &records, false);
+        let b = Hub::load(&client_store, &client_records, false);
         let (host, client) = session(&a, &b, Method::Resume(ticket), 2);
         joined(&host);
         joined(&client);
         assert!(a.prompt().is_none() && b.prompt().is_none());
         a.disconnect(ticket, true);
         assert!(host.task.join().unwrap() && client.task.join().unwrap());
-        assert!(matches!(
-            records[0].entry().unwrap().get_password(),
-            Err(keyring::Error::NoEntry)
-        ));
+        assert_eq!(server.read(records[0].slot()).unwrap(), None);
+        assert_eq!(
+            client_store.read(client_records[0].slot()).unwrap(),
+            Some(key)
+        );
         a.sync(&mut records);
         assert!(records.is_empty());
         let (host, client) = session(&a, &b, Method::Resume(ticket), 2);
@@ -614,8 +622,57 @@ mod tests {
     }
 
     #[test]
+    fn missing_legacy_keys_require_confirmation_and_can_be_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyStore::new(Some(&dir.path().join("settings.json")));
+        let client_store = KeyStore::new(Some(&dir.path().join("client/settings.json")));
+        let old = Record {
+            ticket: [9; 16],
+            device: [2; 16],
+            name: "Client".into(),
+            ip: "127.0.0.1".parse().unwrap(),
+            local_host: true,
+        };
+        let a = Hub::load(&store, std::slice::from_ref(&old), true);
+        let b = Hub::load(
+            &client_store,
+            &[Record {
+                local_host: false,
+                device: [1; 16],
+                ..old.clone()
+            }],
+            false,
+        );
+        assert!(!a.can_resume(old.ticket) && !b.can_resume(old.ticket));
+        let (host, client) = session(&a, &b, Method::Pair(Some([1; 16])), 2);
+        let pa = wait_for_prompt(&a);
+        let pb = wait_for_prompt(&b);
+        assert_eq!(pa.code, pb.code);
+        // Simulate a temporarily unwritable directory. This session should
+        // still work, then persist the new key once storage recovers.
+        let blocked = dir.path().join("keys");
+        std::fs::write(&blocked, b"blocked").unwrap();
+        a.decide(&pa, true);
+        b.decide(&pb, true);
+        joined(&host);
+        joined(&client);
+        let mut records = vec![old.clone()];
+        assert!(a.sync(&mut records));
+        assert_eq!(records.len(), 1);
+        let ticket = records[0].ticket;
+        assert_ne!(ticket, old.ticket);
+        std::fs::remove_file(&blocked).unwrap();
+        assert!(!a.sync(&mut records));
+        store.write(Slot::Host, &[3; 32]).unwrap();
+        assert!(Hub::load(&store, &records, true).can_resume(ticket));
+        a.disconnect(ticket, true);
+        assert!(host.task.join().unwrap() && client.task.join().unwrap());
+        assert_eq!(store.read(Slot::Host).unwrap(), Some([3; 32]));
+    }
+
+    #[test]
     fn expired_or_stale_decisions_do_not_approve_a_request() {
-        let a = Hub::load(&[], true);
+        let a = Hub::load(&KeyStore::default(), &[], true);
         let b = Hub::default();
         let (host, client) = session(&a, &b, Method::Pair(None), 2);
         let mut stale = wait_for_prompt(&a);
@@ -633,7 +690,7 @@ mod tests {
     #[test]
     fn cancellation_and_discovery_off_never_grant_access() {
         for cancel_host in [true, false] {
-            let a = Hub::load(&[], true);
+            let a = Hub::load(&KeyStore::default(), &[], true);
             let b = Hub::default();
             let (host, client) = session(&a, &b, Method::Pair(None), 2);
             let pa = wait_for_prompt(&a);

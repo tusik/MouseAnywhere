@@ -72,6 +72,9 @@ jobs:
             echo "Release $tag already exists. Keeping its original files."
             exit 0
           fi
+          if [[ -f "docs/releases/$tag.md" ]]; then
+            intro+=$'\n\n'"$(cat "docs/releases/$tag.md")"
+          fi
           gh release create "$tag" "${flags[@]}" dist/mouse-anywhere.exe dist/MouseAnywhere-macOS.zip \
             --notes "$intro
 

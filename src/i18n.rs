@@ -175,16 +175,16 @@ impl Message {
                 "Enter the host’s IPv4 address.",
             ),
             Self::KeyRequired => lang.text(
-                "请输入 64 位配对密钥",
-                "Enter the 64-character pairing key.",
+                "请粘贴主控机「手动配对」里的 64 位密钥",
+                "Paste the 64-character key from Manual pairing on the host.",
             ),
             Self::CredentialRead => lang.text(
-                "无法读取系统凭据，本次密钥不会保存。请检查系统权限后重启。",
-                "Cannot read system credentials. This key won’t be saved. Check permissions and restart the app.",
+                "本地密钥无法读取。请更换主控机密钥或重新粘贴收到的密钥。",
+                "Cannot read the local key. Generate a new host key or paste the host’s key again.",
             ),
             Self::CredentialWrite => lang.text(
-                "系统凭据更新失败，重启后可能仍使用旧密钥。",
-                "Couldn’t save credentials. The old key may still be used after restart.",
+                "密钥更改尚未保存，请检查本地 keys 目录的写入权限。",
+                "Key changes are not saved. Check write access to the local keys folder.",
             ),
             Self::Starting => lang.text("正在启动…", "Starting…"),
             Self::ConnectFailed => lang.text(

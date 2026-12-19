@@ -1,6 +1,7 @@
 use crate::{
     discovery::Discovery,
     i18n::{Language, Locale, Message},
+    keystore::{KeyStore, Slot},
     router::{Cell, Direction, EdgeRange, EdgeRules, ScreenEdge, LOCAL},
     session::{Command, Config, DeviceView, Session, View, PORT},
     settings::{self, Credential, Preferences, SharedPositions},
@@ -363,12 +364,13 @@ impl App {
         if !addresses.contains(&prefs.ip) {
             prefs.ip = addresses.first().cloned().unwrap_or_default();
         }
+        let store = KeyStore::new(path.as_deref());
         let mut app = Self {
             path,
             save_error,
             positions: std::sync::Arc::new(std::sync::Mutex::new(prefs.positions.clone())),
             locale: prefs.language.resolve(),
-            hub: Hub::load(&prefs.pairs, prefs.discoverable),
+            hub: Hub::load(&store, &prefs.pairs, prefs.discoverable),
             discovery: None,
             manual: false,
             removing: None,
@@ -378,8 +380,8 @@ impl App {
             saved: None,
             last_save: Instant::now(),
             addresses,
-            key: Credential::load(true),
-            code: Credential::load(false),
+            key: Credential::load(&store, Slot::Host),
+            code: Credential::load(&store, Slot::Receiver),
             show_key: false,
             page: Page::Home,
             show_edges: false,
@@ -1305,6 +1307,24 @@ impl App {
         });
         divider(ui);
         title(ui, lang.text("手动配对密钥", "Manual pairing key"));
+        note(ui, lang.text(
+            "只有手动连接才需要这串密钥。附近设备点「加入」，核对两边的六位验证码即可。",
+            "Only manual connections need this key. For nearby hosts, click Join and compare the six digits.",
+        ));
+        if (self.prefs.host || !running)
+            && inline_action(
+                ui,
+                if self.prefs.host {
+                    lang.text("查看地址和复制密钥", "View address and copy key")
+                } else {
+                    lang.text("填写地址和密钥", "Enter host address and key")
+                },
+            )
+            .clicked()
+        {
+            self.manual = true;
+            self.navigate(Page::Home);
+        }
         if running {
             note(
                 ui,
@@ -1324,19 +1344,21 @@ impl App {
             note(
                 ui,
                 lang.text(
-                    "更换后，使用此密钥的接收机需要重新输入。验证码配对的设备不受影响。",
+                    "更换后，只有手动连接的接收机需要重新填写。",
                     "Only devices using this manual key will need the new one.",
                 ),
             );
             if inline_action(ui, lang.text("更换密钥", "New key")).clicked() {
-                self.key.value = hex::encode(rand::random::<crate::wire::Key>());
-                self.key.save();
+                self.key.change(Some(rand::random()));
                 self.copied = None;
             }
         } else if self.code.value.is_empty() {
             note(
                 ui,
-                lang.text("尚未填写配对密钥。", "No pairing key entered."),
+                lang.text(
+                    "请从主控机的「手动配对」复制密钥。",
+                    "Copy the key from Manual pairing on the host.",
+                ),
             );
         } else {
             note(
@@ -1347,8 +1369,7 @@ impl App {
                 ),
             );
             if inline_action(ui, lang.text("忘记密钥", "Forget key")).clicked() {
-                self.code.value.clear();
-                self.code.save();
+                self.code.change(None);
             }
         }
         self.credential_error(ui);
@@ -1613,8 +1634,8 @@ impl eframe::App for App {
                     ui.colored_label(
                         RED,
                         self.locale.text(
-                            "设备密钥读写失败，请检查系统凭据。",
-                            "Couldn’t access device keys. Check your system credential store.",
+                            "设备密钥未能保存或移除，请检查本地 keys 目录的写入权限。",
+                            "Could not save or remove device keys. Check write access to the local keys folder.",
                         ),
                     );
                 }

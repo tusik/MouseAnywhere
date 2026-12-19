@@ -1,5 +1,6 @@
 use crate::{
     i18n::{Language, Message},
+    keystore::{KeyStore, Slot},
     router::{Cell, EdgeRules},
     session::Options,
     wire::{DeviceId, Key},
@@ -16,7 +17,7 @@ use tempfile::NamedTempFile;
 pub type Positions = BTreeMap<String, Cell>;
 pub type SharedPositions = Arc<Mutex<Positions>>;
 
-// Only non-secret preferences belong here. Pairing keys use the OS credential store.
+// Only non-secret preferences belong here. Pairing keys live in the separate local store.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -119,64 +120,66 @@ pub fn parse_key(value: &str) -> Option<Key> {
 }
 
 pub struct Credential {
-    entry: Option<keyring::Entry>,
+    store: KeyStore,
+    slot: Slot,
     pub value: String,
-    saved: String,
+    saved: Option<Key>,
     pub error: Option<Message>,
 }
 
 impl Credential {
-    pub fn load(controller: bool) -> Self {
-        let account = if controller { "controller" } else { "receiver" };
-        Self::read(
-            keyring::Entry::new("local.mouseanywhere.desktop", account),
-            controller,
-        )
-    }
-
-    fn read(entry: keyring::Result<keyring::Entry>, controller: bool) -> Self {
-        let mut error = None;
-        let mut entry = entry.ok();
-        let saved = match entry.as_ref().map(|e| e.get_password()) {
-            Some(Ok(key)) if parse_key(&key).is_some() => key.trim().to_owned(),
-            Some(Err(keyring::Error::NoEntry)) => String::new(),
-            _ => {
-                // Do not replace an existing key if the keychain was locked or inaccessible.
-                error = Some(Message::CredentialRead);
-                entry = None;
-                String::new()
-            }
+    pub fn load(store: &KeyStore, slot: Slot) -> Self {
+        let (saved, error) = match store.read(slot) {
+            Ok(saved) => (saved, None),
+            Err(_) => (None, Some(Message::CredentialRead)),
         };
-        let value = if saved.is_empty() && controller {
-            hex::encode(rand::random::<Key>())
-        } else {
-            saved.clone()
+        let value = match saved {
+            Some(key) => hex::encode(key),
+            None if matches!(slot, Slot::Host) => hex::encode(rand::random::<Key>()),
+            None => String::new(),
         };
         Self {
-            entry,
-            saved,
+            store: store.clone(),
+            slot,
             value,
+            saved,
             error,
         }
     }
 
+    pub fn change(&mut self, key: Option<Key>) {
+        self.value = key.map(hex::encode).unwrap_or_default();
+        // Explicit rotation or removal may replace an unreadable file.
+        self.error = None;
+        self.save();
+    }
+
     pub fn save(&mut self) {
-        let Some(entry) = &self.entry else { return };
-        let key = self.value.trim();
-        if key == self.saved || self.error.is_some() {
+        let key = match parse_key(&self.value) {
+            Some(key) => Some(key),
+            None if self.value.trim().is_empty() => None,
+            None => return,
+        };
+        if self.error == Some(Message::CredentialRead) && matches!(self.slot, Slot::Host) {
+            // Don't overwrite an unreadable file with the temporary startup key.
             return;
         }
-        let result = if key.is_empty() {
-            entry.delete_credential()
-        } else if parse_key(key).is_some() {
-            entry.set_password(key)
-        } else {
+        if key == self.saved {
+            if self.error == Some(Message::CredentialWrite) {
+                self.error = None;
+            }
             return;
+        }
+        let result = match key {
+            Some(ref bytes) => self.store.write(self.slot, bytes),
+            None => self.store.remove(self.slot),
         };
-        if result.is_ok() || (key.is_empty() && matches!(result, Err(keyring::Error::NoEntry))) {
-            self.saved = key.to_owned();
-        } else {
-            self.error = Some(Message::CredentialWrite);
+        match result {
+            Ok(()) => {
+                self.saved = key;
+                self.error = None;
+            }
+            Err(_) => self.error = Some(Message::CredentialWrite),
         }
     }
 }
@@ -259,22 +262,64 @@ mod tests {
 
     #[test]
     fn credential_round_trip_rotation_and_removal() {
-        let entry =
-            keyring::Entry::new_with_credential(Box::<keyring::mock::MockCredential>::default());
-        let mut key = Credential::read(Ok(entry), true);
-        assert!(parse_key(&key.value).is_some());
-        key.save();
-        let original = key.value;
-        let mut key = Credential::read(Ok(key.entry.unwrap()), true);
-        assert_eq!(key.value, original);
-        key.value = hex::encode([42u8; 32]);
-        key.save();
-        let mut key = Credential::read(Ok(key.entry.unwrap()), false);
-        assert_eq!(key.value, hex::encode([42u8; 32]));
-        key.value.clear();
-        key.save();
-        assert!(Credential::read(Ok(key.entry.unwrap()), false)
-            .value
-            .is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyStore::new(Some(&dir.path().join("settings.json")));
+        let mut host = Credential::load(&store, Slot::Host);
+        let mut receiver = Credential::load(&store, Slot::Receiver);
+        assert!(receiver.value.is_empty());
+        host.save();
+        assert_eq!(Credential::load(&store, Slot::Host).value, host.value);
+        receiver.value.clone_from(&host.value);
+        receiver.save();
+        host.change(Some([42; 32]));
+        assert_eq!(store.read(Slot::Host).unwrap(), Some([42; 32]));
+        assert_ne!(host.value, receiver.value);
+        assert_eq!(
+            Credential::load(&store, Slot::Receiver).value,
+            receiver.value
+        );
+        receiver.change(None);
+        assert_eq!(store.read(Slot::Receiver).unwrap(), None);
+        assert_eq!(store.read(Slot::Host).unwrap(), Some([42; 32]));
+    }
+
+    #[test]
+    fn bad_input_and_failed_writes_do_not_destroy_the_last_good_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyStore::new(Some(&dir.path().join("settings.json")));
+        let mut receiver = Credential::load(&store, Slot::Receiver);
+        receiver.change(Some([7; 32]));
+        receiver.value = "123456".into();
+        receiver.save();
+        assert_eq!(store.read(Slot::Receiver).unwrap(), Some([7; 32]));
+        let keys = dir.path().join("keys");
+        let backup = dir.path().join("backup");
+        fs::rename(&keys, &backup).unwrap();
+        fs::write(&keys, b"blocked").unwrap();
+        receiver.change(Some([8; 32]));
+        assert_eq!(receiver.error, Some(Message::CredentialWrite));
+        fs::remove_file(&keys).unwrap();
+        fs::rename(backup, keys).unwrap();
+        assert_eq!(store.read(Slot::Receiver).unwrap(), Some([7; 32]));
+        receiver.save();
+        assert_eq!(receiver.error, None);
+        assert_eq!(store.read(Slot::Receiver).unwrap(), Some([8; 32]));
+    }
+
+    #[test]
+    fn unreadable_host_key_requires_explicit_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyStore::new(Some(&dir.path().join("settings.json")));
+        store.write(Slot::Host, &[1; 32]).unwrap();
+        let file = dir.path().join("keys/host.key");
+        fs::write(&file, b"broken").unwrap();
+        let mut host = Credential::load(&store, Slot::Host);
+        assert!(parse_key(&host.value).is_some());
+        host.save();
+        assert_eq!(host.error, Some(Message::CredentialRead));
+        assert_eq!(fs::read(&file).unwrap(), b"broken");
+        host.change(Some([2; 32]));
+        assert_eq!(host.error, None);
+        assert_eq!(store.read(Slot::Host).unwrap(), Some([2; 32]));
     }
 }
