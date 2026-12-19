@@ -5,6 +5,7 @@ use crate::{
 use mdns_sd::{Receiver, ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::{collections::BTreeMap, net::Ipv4Addr};
 
+const PAIR_VERSION: &str = "3";
 const SERVICE: &str = "_mouseanywhere._tcp.local.";
 
 #[derive(Clone)]
@@ -37,7 +38,7 @@ impl Discovery {
         service.daemon.disable_interface(mdns_sd::IfKind::IPv6)?;
         if let Some((name, device)) = publish {
             let id = hex::encode(device);
-            let props = [("id", id.as_str()), ("name", name), ("v", "2")];
+            let props = [("id", id.as_str()), ("name", name), ("v", PAIR_VERSION)];
             let mut info = ServiceInfo::new(
                 SERVICE,
                 &id,
@@ -65,7 +66,9 @@ impl Discovery {
                     self.hosts.remove(&fullname);
                 }
                 ServiceEvent::ServiceResolved(info) => {
-                    if info.get_port() != PORT || info.get_property_val_str("v") != Some("2") {
+                    if info.get_port() != PORT
+                        || info.get_property_val_str("v") != Some(PAIR_VERSION)
+                    {
                         continue;
                     }
                     let Some(device) = info

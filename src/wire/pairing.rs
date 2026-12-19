@@ -1,11 +1,12 @@
-//! New connections start with UKEY2. Only an approved pair receives a random
-//! per-device PSK. Both new and returning peers then use the normal Noise link.
+//! First contact uses Noise NN with a human-verified short code.
+//! Only an approved pair receives a random per-device PSK. Both new and
+//! returning peers then use the normal Noise link.
 use super::Cipher;
 use super::{handshake_with_first, read_frame, write_frame, DeviceId, Key, Result};
 use crate::keystore::{KeyStore, Slot};
-use crypto_provider_rustcrypto::RustCrypto;
 use rand::random;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     net::{IpAddr, TcpStream},
@@ -16,15 +17,11 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use ukey2_connections::{
-    D2DConnectionContextV1, D2DHandshakeContext, HandshakeImplementation,
-    InitiatorD2DHandshakeContext, NextProtocol, ServerD2DHandshakeContext,
-};
 
-const PAIR: &[u8] = b"MA2:pair";
+const PAIR: &[u8] = b"MA3:pair";
 const RESUME: &[u8] = b"MA2:resume:";
 const TIMEOUT: Duration = Duration::from_secs(60);
-const CONTEXT: &[u8] = b"MouseAnywhere/pair/2";
+const CONTEXT: &[u8] = b"MouseAnywhere/pair/3";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Method {
@@ -274,65 +271,93 @@ impl Drop for Request {
     }
 }
 
-fn ukey(stream: &mut TcpStream, host: bool) -> Result<(u32, D2DConnectionContextV1)> {
-    let version = HandshakeImplementation::Spec;
-    let protocol = NextProtocol::Aes256GcmSiv;
-    let mut ctx: Box<dyn D2DHandshakeContext> = if host {
-        Box::new(ServerD2DHandshakeContext::<RustCrypto>::new(
-            version,
-            &[protocol],
-        ))
-    } else {
-        Box::new(InitiatorD2DHandshakeContext::<RustCrypto>::new(
-            version,
-            vec![protocol],
-        ))
-    };
-    let mut buf = [0; 4096];
-    for send in [!host, host, !host] {
-        if send {
-            write_frame(
-                stream,
-                &ctx.get_next_handshake_message()
-                    .ok_or("missing handshake")?,
-            )?;
-        } else {
-            let n = read_frame(stream, &mut buf)?;
-            ctx.handle_handshake_message(&buf[..n])
-                .map_err(|_| "invalid handshake")?;
-        }
-    }
-    let bytes = ctx
-        .completed_handshake()
-        .map_err(|_| "incomplete handshake")?
-        .auth_string::<RustCrypto>()
-        .derive_array::<4>()
-        .ok_or("no code")?;
-    let channel = ctx
-        .to_connection_context()
-        .map_err(|_| "no pairing channel")?;
-    Ok((u32::from_be_bytes(bytes) % 1_000_000, channel))
-}
-
 #[derive(Serialize, Deserialize)]
 enum Control {
     Identity(DeviceId, String),
+    Commit([u8; 32]),
+    Challenge([u8; 32]),
+    Reveal([u8; 32]),
     Confirm(bool),
     Grant(DeviceId, Key),
 }
 
-fn put(s: &mut TcpStream, c: &mut D2DConnectionContextV1, msg: Control) -> Result<()> {
-    let bytes =
-        c.encode_message_to_peer::<RustCrypto>(&postcard::to_allocvec(&msg)?, Some(CONTEXT));
-    Ok(write_frame(s, &bytes)?)
+fn put(s: &mut TcpStream, channel: &Cipher, msg: Control) -> Result<()> {
+    super::send(s, channel, &msg, &mut [0; 2048])
 }
-fn get(s: &mut TcpStream, c: &mut D2DConnectionContextV1) -> Result<Control> {
-    let mut buf = [0; 2048];
-    let n = read_frame(s, &mut buf)?;
-    let bytes = c
-        .decode_message_from_peer::<RustCrypto>(&buf[..n], Some(CONTEXT))
-        .map_err(|_| "invalid pairing message")?;
-    Ok(postcard::from_bytes(&bytes)?)
+
+fn get(s: &mut TcpStream, channel: &Cipher) -> Result<Control> {
+    let mut plain = [0; 2048];
+    let bytes = super::read_payload(s, channel, &mut [0; 2048], &mut plain)?;
+    let (msg, rest) = postcard::take_from_bytes(bytes)?;
+    if !rest.is_empty() {
+        return Err("trailing pairing data".into());
+    }
+    Ok(msg)
+}
+
+fn pairing_channel(s: &mut TcpStream, host: bool) -> Result<(Cipher, [u8; 32])> {
+    let builder =
+        snow::Builder::new("Noise_NN_25519_ChaChaPoly_BLAKE2s".parse()?).prologue(CONTEXT);
+    let state = super::exchange_nn(s, host, builder, None)?;
+    let binding = state.get_handshake_hash().try_into()?;
+    Ok((Arc::new(Mutex::new(state.into_transport_mode()?)), binding))
+}
+
+fn commitment(binding: &[u8; 32], nonce: &[u8; 32]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"MouseAnywhere/pair/3/commit")
+        .chain_update(binding)
+        .chain_update(nonce)
+        .finalize()
+        .into()
+}
+
+// The receiver commits before the host chooses its challenge. Neither party
+// can choose its contribution after seeing the other's. Display a code only
+// after checking the opening, and bind it to this channel and both identities.
+fn compare_code(
+    s: &mut TcpStream,
+    channel: &Cipher,
+    host: bool,
+    binding: [u8; 32],
+    local: (DeviceId, &str),
+    peer: (DeviceId, &str),
+) -> Result<u32> {
+    let (receiver, server) = if host { (peer, local) } else { (local, peer) };
+    let context: [u8; 32] = Sha256::new()
+        .chain_update(binding)
+        .chain_update(postcard::to_allocvec(&(receiver, server))?)
+        .finalize()
+        .into();
+    let (nonce, challenge) = if host {
+        let Control::Commit(expected) = get(s, channel)? else {
+            return Err("expected commitment".into());
+        };
+        let challenge = random();
+        put(s, channel, Control::Challenge(challenge))?;
+        let Control::Reveal(nonce) = get(s, channel)? else {
+            return Err("expected reveal".into());
+        };
+        if commitment(&context, &nonce) != expected {
+            return Err("invalid pairing commitment".into());
+        }
+        (nonce, challenge)
+    } else {
+        let nonce = random();
+        put(s, channel, Control::Commit(commitment(&context, &nonce)))?;
+        let Control::Challenge(challenge) = get(s, channel)? else {
+            return Err("expected challenge".into());
+        };
+        put(s, channel, Control::Reveal(nonce))?;
+        (nonce, challenge)
+    };
+    let digest = Sha256::new()
+        .chain_update(b"MouseAnywhere/pair/3/display")
+        .chain_update(context)
+        .chain_update(nonce)
+        .chain_update(challenge)
+        .finalize();
+    Ok((u64::from_be_bytes(digest[..8].try_into()?) % 1_000_000) as u32)
 }
 
 impl Auth {
@@ -355,15 +380,23 @@ impl Auth {
             }
             state.last = Some(Instant::now());
         }
-        let (code, mut channel) = ukey(s, self.host)?;
-        put(s, &mut channel, Control::Identity(local, name.into()))?;
-        let Control::Identity(device, remote) = get(s, &mut channel)? else {
+        let (channel, binding) = pairing_channel(s, self.host)?;
+        put(s, &channel, Control::Identity(local, name.into()))?;
+        let Control::Identity(device, remote) = get(s, &channel)? else {
             return Err("missing identity".into());
         };
         if local == device || expected.is_some_and(|id| id != device) || !super::valid_name(&remote)
         {
             return Err("invalid identity".into());
         }
+        let code = compare_code(
+            s,
+            &channel,
+            self.host,
+            binding,
+            (local, name),
+            (device, &remote),
+        )?;
         let ip = s.peer_addr()?.ip();
         let deadline = Instant::now() + TIMEOUT;
         let id = random();
@@ -410,8 +443,8 @@ impl Auth {
         // No keys, input or data are sent before both local decisions are positive.
         loop {
             let ours = accepted()?;
-            put(s, &mut channel, Control::Confirm(ours))?;
-            let Control::Confirm(theirs) = get(s, &mut channel)? else {
+            put(s, &channel, Control::Confirm(ours))?;
+            let Control::Confirm(theirs) = get(s, &channel)? else {
                 return Err("expected confirmation".into());
             };
             if ours && theirs && accepted()? {
@@ -421,10 +454,10 @@ impl Auth {
         }
         let (ticket, key) = if self.host {
             let (ticket, key) = (random(), random());
-            put(s, &mut channel, Control::Grant(ticket, key))?;
+            put(s, &channel, Control::Grant(ticket, key))?;
             (ticket, key)
         } else {
-            let Control::Grant(ticket, key) = get(s, &mut channel)? else {
+            let Control::Grant(ticket, key) = get(s, &channel)? else {
                 return Err("missing grant".into());
             };
             (ticket, key)
@@ -458,6 +491,8 @@ impl Auth {
             let hello = &buf[..n];
             if hello == PAIR {
                 Method::Pair(None)
+            } else if hello == b"MA2:pair" {
+                return Err("incompatible pairing version".into());
             } else if let Some(ticket) = hello.strip_prefix(RESUME) {
                 Method::Resume(ticket.try_into()?)
             } else {
@@ -567,6 +602,69 @@ mod tests {
     }
 
     #[test]
+    fn invalid_opening_never_prompts_or_registers_peer() {
+        let hub = Hub::load(&KeyStore::default(), &[], true);
+        let auth = Auth {
+            host: true,
+            manual: [0; 32],
+            method: Method::Manual,
+            hub: hub.clone(),
+            stop: Default::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let host = thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            auth.negotiate(&mut stream, "Host", [1; 16])
+                .err()
+                .unwrap()
+                .to_string()
+        });
+        write_frame(&mut socket, PAIR).unwrap();
+        let (channel, _) = pairing_channel(&mut socket, false).unwrap();
+        put(
+            &mut socket,
+            &channel,
+            Control::Identity([2; 16], "Client".into()),
+        )
+        .unwrap();
+        assert!(matches!(
+            get(&mut socket, &channel).unwrap(),
+            Control::Identity(..)
+        ));
+        put(&mut socket, &channel, Control::Commit([0; 32])).unwrap();
+        assert!(matches!(
+            get(&mut socket, &channel).unwrap(),
+            Control::Challenge(_)
+        ));
+        put(&mut socket, &channel, Control::Reveal([1; 32])).unwrap();
+        assert_eq!(host.join().unwrap(), "invalid pairing commitment");
+        assert!(hub.prompt().is_none());
+        assert!(hub.0.lock().unwrap().peers.is_empty());
+    }
+
+    #[test]
+    fn old_pairing_requests_are_rejected_without_manual_fallback() {
+        let auth = Auth {
+            host: true,
+            manual: [0; 32],
+            method: Method::Manual,
+            hub: Hub::load(&KeyStore::default(), &[], true),
+            stop: Default::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        write_frame(&mut socket, b"MA2:pair").unwrap();
+        let mut stream = listener.accept().unwrap().0;
+        let error = auth.negotiate(&mut stream, "Host", [1; 16]).err().unwrap();
+        assert_eq!(error.to_string(), "incompatible pairing version");
+        assert!(auth.hub.prompt().is_none());
+    }
+
+    #[test]
     fn approvals_resume_and_revocation() {
         let dir = tempfile::tempdir().unwrap();
         let server = KeyStore::new(Some(&dir.path().join("server/settings.json")));
@@ -576,6 +674,7 @@ mod tests {
         let (host, client) = session(&a, &b, Method::Pair(Some([1; 16])), 2);
         let pa = wait_for_prompt(&a);
         let pb = wait_for_prompt(&b);
+        assert!(pa.code < 1_000_000);
         assert_eq!(pa.code, pb.code);
         assert_eq!(pa.name, "Client");
         assert_eq!(pb.name, "主控机");

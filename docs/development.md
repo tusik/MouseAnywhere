@@ -4,7 +4,7 @@
 
 ## 从源码构建
 
-安装 [Rust stable](https://rustup.rs/)、Git 和 Protocol Buffers 编译器 `protoc`。配对功能依赖 Google 的 UKEY2 Rust 实现，首次构建需要下载 Git 依赖及子模块。请先运行 `protoc --version` 确认编译器在 PATH 中。可在 Python 虚拟环境中运行 `python -m pip install protoc-wheel-0==30.2` 安装。Windows 还需要 MSVC C++ 工具链和 Windows SDK，macOS 打包需要 Xcode Command Line Tools 和带有 `venv` 的 Python 3。
+安装 [Rust stable](https://rustup.rs/) 和 Git。Rust 依赖全部来自 crates.io，首次构建会按 `Cargo.lock` 下载。Windows 还需要 MSVC C++ 工具链和 Windows SDK，macOS 打包需要 Xcode Command Line Tools 和带有 `venv` 的 Python 3。
 
 ```sh
 git clone https://github.com/tusik/MouseAnywhere.git
@@ -61,7 +61,7 @@ cargo test --locked
 | --- | --- |
 | [`src/ui.rs`](../src/ui.rs) | 中英文界面、设备排列、配对和文件选择 |
 | [`src/discovery.rs`](../src/discovery.rs) | 局域网服务发布与搜索 |
-| [`src/wire/pairing.rs`](../src/wire/pairing.rs) | UKEY2 握手、双端确认、设备密钥与重连 |
+| [`src/wire/pairing.rs`](../src/wire/pairing.rs) | Noise 握手、六位码核对、双端确认、设备密钥与重连 |
 | [`src/settings.rs`](../src/settings.rs) | 用户配置文件、设备标识和手动密钥管理 |
 | [`src/keystore.rs`](../src/keystore.rs) | 本地密钥文件、原子替换和 Windows DPAPI 保护 |
 | [`src/session.rs`](../src/session.rs) | 会话管理、剪贴板协商和转发 |

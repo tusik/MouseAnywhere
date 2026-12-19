@@ -6,8 +6,7 @@ license = "MIT"
 
 [dependencies]
 mdns-sd = { version = "0.23.1", default-features = false }
-ukey2_connections = { git = "https://beto-core.googlesource.com/beto-core.git", rev = "479289ef072b0880c0347d36937265e44f00f4ee" }
-crypto_provider_rustcrypto = { git = "https://beto-core.googlesource.com/beto-core.git", rev = "479289ef072b0880c0347d36937265e44f00f4ee", features = ["std", "alloc"] }
+sha2 = "0.10"
 arboard = { version = "3.7", default-features = false }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 hex = "0.4"

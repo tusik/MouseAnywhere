@@ -121,7 +121,7 @@ fn handshake_with_first(
     stream: &mut TcpStream,
     host: bool,
     key: &Key,
-    mut first: Option<&[u8]>,
+    first: Option<&[u8]>,
 ) -> Result<TransportState> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(4)))?;
@@ -129,6 +129,17 @@ fn handshake_with_first(
     let builder = Builder::new("Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s".parse()?)
         .prologue(b"MouseAnywhere/1")
         .psk(0, key);
+    Ok(exchange_nn(stream, host, builder, first)?.into_transport_mode()?)
+}
+
+// Both uses of NN exchange exactly two empty handshake messages. Only the
+// established link has a PSK. Pairing authenticates its own transcript in the UI.
+fn exchange_nn(
+    stream: &mut TcpStream,
+    host: bool,
+    builder: Builder<'_>,
+    mut first: Option<&[u8]>,
+) -> Result<snow::HandshakeState> {
     let mut state = if host {
         builder.build_responder()?
     } else {
@@ -146,7 +157,7 @@ fn handshake_with_first(
             state.read_message(&buf[..n], &mut [])?;
         }
     }
-    Ok(state.into_transport_mode()?)
+    Ok(state)
 }
 
 type Cipher = Arc<Mutex<TransportState>>;
