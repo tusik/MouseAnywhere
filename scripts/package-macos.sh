@@ -12,7 +12,20 @@ case "$release" in
 esac
 cargo build --release --locked
 app=target/release/MouseAnywhere.app
+dmg=target/release/MouseAnywhere-macOS.dmg
+tools=target/dmg-tools
+dmgbuild_version=1.6.5
+installed_version=$("$tools/bin/python" -c 'import dmgbuild; print(dmgbuild.__version__)' 2>/dev/null || true)
+if [ "$installed_version" != "$dmgbuild_version" ]; then
+    python3 -m venv "$tools"
+    "$tools/bin/python" -m pip install "dmgbuild==$dmgbuild_version"
+fi
+work=$(mktemp -d target/release/dmg.XXXXXXXX)
+trap 'rm -rf "$work"' EXIT
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir "$work/MouseAnywhere.iconset"
+xcrun swift scripts/macos-artwork.swift "$work" "v$(printf '%s' "$release" | sed 's/-/./')"
+iconutil -c icns "$work/MouseAnywhere.iconset" -o "$app/Contents/Resources/MouseAnywhere.icns"
 for locale in en zh-Hans; do
     target="$app/Contents/Resources/$locale.lproj"
     mkdir -p "$target"
@@ -31,5 +44,17 @@ if [ "$identity" = "-" ]; then
 fi
 codesign --force --sign "$identity" "$app"
 codesign --verify --strict "$app"
-ditto -c -k --keepParent "$app" target/release/MouseAnywhere-macOS.zip
-printf 'Created %s (v%s)\n' "$app" "$version"
+"$tools/bin/dmgbuild" -s scripts/dmg-settings.py -D app="$app" -D artwork="$work" \
+    MouseAnywhere "$work/MouseAnywhere-macOS.dmg"
+hdiutil verify -quiet "$work/MouseAnywhere-macOS.dmg"
+# Validate the distribution copy too. Finder metadata can invalidate a signed app.
+(
+    mount="$PWD/$work/volume"
+    mkdir "$mount"
+    hdiutil attach -quiet -readonly -nobrowse -mountpoint "$mount" "$work/MouseAnywhere-macOS.dmg"
+    trap 'hdiutil detach -quiet "$mount"' EXIT
+    test "$(readlink "$mount/Applications")" = /Applications
+    codesign --verify --strict "$mount/MouseAnywhere.app"
+)
+mv "$work/MouseAnywhere-macOS.dmg" "$dmg"
+printf 'Created %s and %s (v%s)\n' "$app" "$dmg" "$version"

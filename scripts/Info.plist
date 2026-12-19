@@ -10,6 +10,8 @@
     <string>MouseAnywhere</string>
     <key>CFBundleExecutable</key>
     <string>MouseAnywhere</string>
+    <key>CFBundleIconFile</key>
+    <string>MouseAnywhere.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>NSHighResolutionCapable</key>

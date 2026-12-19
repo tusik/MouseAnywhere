@@ -4,7 +4,7 @@
 
 ## 从源码构建
 
-安装 [Rust stable](https://rustup.rs/)、Git 和 Protocol Buffers 编译器 `protoc`。配对功能依赖 Google 的 UKEY2 Rust 实现，首次构建需要下载 Git 依赖及子模块。请先运行 `protoc --version` 确认编译器在 PATH 中。可在 Python 虚拟环境中运行 `python -m pip install protoc-wheel-0==30.2` 安装。Windows 还需要 MSVC C++ 工具链和 Windows SDK，macOS 打包需要 Xcode Command Line Tools 和 Python 3。
+安装 [Rust stable](https://rustup.rs/)、Git 和 Protocol Buffers 编译器 `protoc`。配对功能依赖 Google 的 UKEY2 Rust 实现，首次构建需要下载 Git 依赖及子模块。请先运行 `protoc --version` 确认编译器在 PATH 中。可在 Python 虚拟环境中运行 `python -m pip install protoc-wheel-0==30.2` 安装。Windows 还需要 MSVC C++ 工具链和 Windows SDK，macOS 打包需要 Xcode Command Line Tools 和带有 `venv` 的 Python 3。
 
 ```sh
 git clone https://github.com/tusik/MouseAnywhere.git
@@ -18,7 +18,9 @@ cargo build --release --locked
 sh scripts/package-macos.sh
 ```
 
-输出为 `target/release/MouseAnywhere.app` 和 `target/release/MouseAnywhere-macOS.zip`。
+首次打包时，脚本在 `target/dmg-tools/` 创建独立的 Python 虚拟环境并安装 `dmgbuild`。构建产物为 `target/release/MouseAnywhere.app` 和 `target/release/MouseAnywhere-macOS.dmg`。脚本使用 AppKit 生成应用图标和中英文安装背景，将版本号写入背景，再生成并校验只读压缩镜像。无需授权自动控制访达。
+
+本地验收时，打开 DMG，将左侧的 MouseAnywhere 拖到右侧的「应用程序」文件夹。复制完成后推出镜像，从「应用程序」启动。升级前请先退出旧版。
 
 ### 更新版本
 

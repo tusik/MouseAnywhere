@@ -34,7 +34,7 @@ jobs:
           if-no-files-found: error
           path: |
             target/release/mouse-anywhere.exe
-            target/release/MouseAnywhere-macOS.zip
+            target/release/MouseAnywhere-macOS.dmg
   release:
     needs: desktop
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
@@ -59,7 +59,7 @@ jobs:
         run: |
           set -euo pipefail
           test -f dist/mouse-anywhere.exe
-          test -f dist/MouseAnywhere-macOS.zip
+          test -f dist/MouseAnywhere-macOS.dmg
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           tag="v${version/-/.}"
           flags=(--target "$GITHUB_SHA" --title "MouseAnywhere $tag")
@@ -75,7 +75,7 @@ jobs:
           if [[ -f "docs/releases/$tag.md" ]]; then
             intro+=$'\n\n'"$(cat "docs/releases/$tag.md")"
           fi
-          gh release create "$tag" "${flags[@]}" dist/mouse-anywhere.exe dist/MouseAnywhere-macOS.zip \
+          gh release create "$tag" "${flags[@]}" dist/mouse-anywhere.exe dist/MouseAnywhere-macOS.dmg \
             --notes "$intro
 
           ### 主要功能
@@ -87,6 +87,6 @@ jobs:
           ### 安装
 
           - Windows 下载 \`mouse-anywhere.exe\`，直接运行。
-          - macOS 下载 \`MouseAnywhere-macOS.zip\`，解压后把应用移到「应用程序」。应用使用临时签名，未经 Apple 公证。
+          - macOS 下载 \`MouseAnywhere-macOS.dmg\`，打开镜像，将 MouseAnywhere 拖到右侧的「应用程序」文件夹。复制完成后推出镜像，从「应用程序」启动。应用使用临时签名，未经 Apple 公证。
 
           [查看使用说明](https://github.com/$GH_REPO/blob/$tag/README.md#快速开始)"
