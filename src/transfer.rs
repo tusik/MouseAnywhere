@@ -1,3 +1,4 @@
+use crate::i18n::Message;
 use crate::wire::{Link, Packet, CHUNK};
 use std::{
     fs::File,
@@ -27,14 +28,14 @@ pub struct Transfer {
     outbound: Option<Outbound>,
     offer: Option<(String, u64)>,
     download: Option<Download>,
-    note: String,
+    note: Message,
 }
 
 #[derive(Clone, Default)]
 pub struct Progress {
     pub offer: Option<(String, u64)>,
     pub busy: bool,
-    pub status: String,
+    pub status: Message,
     pub ratio: Option<f32>,
 }
 
@@ -65,21 +66,20 @@ impl Transfer {
             ..Default::default()
         };
         if let Some(out) = &self.outbound {
-            let state = if out.ended {
-                "等待保存"
+            info.status = if out.ended {
+                Message::WaitingForSave(out.name.clone())
             } else if out.accepted {
-                "正在发送"
+                Message::Sending(out.name.clone())
             } else {
-                "等待对方接收"
+                Message::WaitingForPeer(out.name.clone())
             };
-            info.status = format!("{state} · {}", out.name);
             if out.accepted {
                 info.ratio = Some(out.sent as f32 / out.size.max(1) as f32);
             }
         }
         if let Some((name, size)) = &self.offer {
             if let Some(d) = &self.download {
-                info.status = format!("正在接收 · {name}");
+                info.status = Message::Receiving(name.clone());
                 info.ratio = Some(d.received as f32 / (*size).max(1) as f32);
             } else {
                 info.offer = self.offer.clone();
@@ -98,11 +98,11 @@ impl Transfer {
             .to_string_lossy()
             .into_owned();
         if !valid(&name) || !path.is_file() {
-            self.note = "请选择文件名有效的普通文件".into();
+            self.note = Message::InvalidFile;
             return;
         }
         let Ok((size, file)) = File::open(path).and_then(|f| Ok((f.metadata()?.len(), f))) else {
-            self.note = "无法读取文件".into();
+            self.note = Message::ReadFailed;
             return;
         };
         if link.send(Packet::Offer(name.clone(), size)) {
@@ -123,7 +123,7 @@ impl Transfer {
         }
         if let Some(dest) = path {
             if dest.exists() {
-                self.note = "文件已存在，请换一个文件名".into();
+                self.note = Message::FileExists;
                 return;
             }
             let Some(parent) = dest.parent() else { return };
@@ -139,13 +139,13 @@ impl Transfer {
                     return;
                 }
                 Err(_) => {
-                    self.note = "无法写入此目录，请重新选择".into();
+                    self.note = Message::InvalidFolder;
                     return;
                 }
             }
         }
         self.offer = None;
-        self.note = "已拒绝文件".into();
+        self.note = Message::Declined;
         link.send(Packet::Accept(false));
     }
 
@@ -153,14 +153,14 @@ impl Transfer {
         match p {
             Packet::Offer(name, size) if self.offer.is_none() && valid(&name) => {
                 self.offer = Some((name, size));
-                self.note.clear();
+                self.note = Message::Empty;
             }
             Packet::Accept(yes) if self.outbound.as_ref().is_some_and(|s| !s.accepted) => {
                 if yes {
                     self.outbound.as_mut().unwrap().accepted = true;
                 } else {
                     self.outbound = None;
-                    self.note = "对方已拒绝".into();
+                    self.note = Message::PeerDeclined;
                 }
             }
             Packet::Data(data) if !data.is_empty() && data.len() <= CHUNK => {
@@ -187,18 +187,18 @@ impl Transfer {
                     && d.tmp.as_file().sync_all().is_ok()
                     && d.tmp.persist_noclobber(&d.dest).is_ok();
                 self.note = if ok {
-                    format!("已保存 · {}", d.dest.display())
+                    Message::Saved(d.dest.display().to_string())
                 } else {
-                    "接收失败，未保存文件".into()
+                    Message::ReceiveFailed
                 };
                 link.send(Packet::Receipt(ok));
             }
             Packet::Receipt(ok) if self.outbound.as_ref().is_some_and(|s| s.ended) => {
                 let out = self.outbound.take().unwrap();
                 self.note = if ok {
-                    format!("发送完成 · {}", out.name)
+                    Message::Sent(out.name)
                 } else {
-                    "对方未能保存文件".into()
+                    Message::PeerSaveFailed
                 };
             }
             _ => link.close(),

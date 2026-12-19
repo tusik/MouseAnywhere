@@ -1,4 +1,7 @@
+pub mod pairing;
+use crate::i18n::Message;
 use crossbeam_channel::{bounded, Receiver, Sender};
+use pairing::Auth;
 use serde::{Deserialize, Serialize};
 use snow::{Builder, TransportState};
 use std::{
@@ -86,8 +89,8 @@ impl Link {
 pub enum Event {
     Joined(Id, String, Screen, Link, Option<DeviceId>),
     Message(Id, Packet),
-    Left(Id, String),
-    Failed(String),
+    Left(Id),
+    Failed(Message),
 }
 
 fn read_frame(stream: &mut TcpStream, buf: &mut [u8]) -> io::Result<usize> {
@@ -109,7 +112,17 @@ fn write_frame(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
     stream.write_all(&frame)
 }
 
+#[cfg(test)]
 fn handshake(stream: &mut TcpStream, host: bool, key: &Key) -> Result<TransportState> {
+    handshake_with_first(stream, host, key, None)
+}
+
+fn handshake_with_first(
+    stream: &mut TcpStream,
+    host: bool,
+    key: &Key,
+    mut first: Option<&[u8]>,
+) -> Result<TransportState> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(4)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
@@ -126,6 +139,8 @@ fn handshake(stream: &mut TcpStream, host: bool, key: &Key) -> Result<TransportS
         if state.is_my_turn() {
             let n = state.write_message(&[], &mut buf)?;
             write_frame(stream, &buf[..n])?;
+        } else if let Some(hello) = first.take() {
+            state.read_message(hello, &mut [])?;
         } else {
             let n = read_frame(stream, &mut buf)?;
             state.read_message(&buf[..n], &mut [])?;
@@ -206,16 +221,24 @@ fn writer(
     let _ = stream.shutdown(Shutdown::Both);
 }
 
+pub fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= 128
+        && !name.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
 pub fn connect(
     mut stream: TcpStream,
-    host: bool,
-    key: Key,
+    auth: Auth,
     name: String,
     size: Screen,
     device: DeviceId,
     events: Sender<Event>,
 ) -> Result<()> {
-    let cipher = Arc::new(Mutex::new(handshake(&mut stream, host, &key)?));
+    let verified = auth.negotiate(&mut stream, &name, device)?;
+    let cipher = verified.cipher.clone();
     let mut encrypted = vec![0; 65535];
     let mut plain = vec![0; 65535];
     send(
@@ -230,11 +253,7 @@ pub fn connect(
         &mut encrypted,
         &mut plain,
     )?)?;
-    if name.trim().is_empty()
-        || name.len() > 128
-        || name.chars().any(char::is_control)
-        || !(32..=65536).contains(&screen.w)
-        || !(32..=65536).contains(&screen.h)
+    if !valid_name(&name) || !(32..=65536).contains(&screen.w) || !(32..=65536).contains(&screen.h)
     {
         return Err("invalid device".into());
     }
@@ -242,6 +261,7 @@ pub fn connect(
     let (fast, input) = bounded(512);
     let (normal, data) = bounded(16);
     let closed = Arc::new(AtomicBool::new(false));
+    verified.activate(&auth, device, &name, &closed)?;
     let link = Link {
         platform,
         fast,
@@ -269,7 +289,7 @@ pub fn connect(
         }
     }
     link.close();
-    let _ = events.send(Event::Left(id, "连接已断开".into()));
+    let _ = events.send(Event::Left(id));
     Ok(())
 }
 
@@ -310,8 +330,13 @@ mod tests {
         let server = thread::spawn(move || {
             connect(
                 socket.accept().unwrap().0,
-                true,
-                [7; 32],
+                Auth {
+                    host: true,
+                    manual: [7; 32],
+                    hub: Default::default(),
+                    method: Default::default(),
+                    stop: Default::default(),
+                },
                 "主机".into(),
                 size,
                 [1; 16],
@@ -321,8 +346,13 @@ mod tests {
         let receiver = thread::spawn(move || {
             connect(
                 TcpStream::connect(addr).unwrap(),
-                false,
-                [7; 32],
+                Auth {
+                    host: false,
+                    manual: [7; 32],
+                    hub: Default::default(),
+                    method: Default::default(),
+                    stop: Default::default(),
+                },
                 "客机".into(),
                 size,
                 [2; 16],

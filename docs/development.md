@@ -4,7 +4,7 @@
 
 ## 从源码构建
 
-安装 [Rust stable](https://rustup.rs/)。Windows 还需要 MSVC C++ 工具链和 Windows SDK，macOS 打包需要 Xcode Command Line Tools 和 Python 3。
+安装 [Rust stable](https://rustup.rs/)、Git 和 Protocol Buffers 编译器 `protoc`。配对功能依赖 Google 的 UKEY2 Rust 实现，首次构建需要下载 Git 依赖及子模块。请先运行 `protoc --version` 确认编译器在 PATH 中。可在 Python 虚拟环境中运行 `python -m pip install protoc-wheel-0==30.2` 安装。Windows 还需要 MSVC C++ 工具链和 Windows SDK，macOS 打包需要 Xcode Command Line Tools 和 Python 3。
 
 ```sh
 git clone https://github.com/tusik/MouseAnywhere.git
@@ -22,11 +22,11 @@ sh scripts/package-macos.sh
 
 ### 更新版本
 
-只需修改 [Cargo.toml](../Cargo.toml) 中 `[package]` 下的 `version`，使用三段数字，不加 `v` 前缀。重新构建后，窗口标题、应用顶部、macOS 版本号和构建号都会使用这个版本。
+只需修改 [Cargo.toml](../Cargo.toml) 中 `[package]` 下的 `version`，不加 `v` 前缀。稳定版用三段数字，例如 `0.2.0`。首个 Beta 写作 `0.2.0-beta`，窗口、应用顶部和 GitHub 标签显示 `v0.2.0.beta`。macOS 短版本号为 `0.2.0`，构建号为 `0.2.0b1`。后续可用 `0.2.0-beta.2` 发布第二个 Beta。
 
 macOS 打包脚本和 GitHub Actions 会在构建前同步项目在 `Cargo.lock` 中的版本。若在本地直接运行带 `--locked` 的命令，改版后先执行一次 `cargo update -p mouse-anywhere`，将自动更新的 `Cargo.lock` 一并提交。
 
-推送到 `master` 后，两个平台都构建成功时，GitHub 会用 `v` 加版本号创建 Release。已发布的同名版本不会被覆盖。
+推送到 `master` 后，两个平台都构建成功时，GitHub 会创建 Release。预发布版会标为 Pre-release，稳定版下载链接保持不变。已发布的同名版本不会被覆盖。
 
 ### macOS 开发签名
 
@@ -49,13 +49,17 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
+在允许组播的网络中，可另外运行 `cargo test --locked advertise_find_and_withdraw -- --ignored`。这项测试会临时发布一个名为「演示主机」的服务，确认能发现并移除它。
+
 自动化测试使用模拟键鼠消息，覆盖焦点切换、断线回退、剪贴板协商、文件保存和加密 TCP 回环，不会向真实桌面注入输入。
 
 ### 代码导览
 
 | 文件 | 职责 |
 | --- | --- |
-| [`src/ui.rs`](../src/ui.rs) | 中文界面、设备排列、配对和文件选择 |
+| [`src/ui.rs`](../src/ui.rs) | 中英文界面、设备排列、配对和文件选择 |
+| [`src/discovery.rs`](../src/discovery.rs) | 局域网服务发布与搜索 |
+| [`src/wire/pairing.rs`](../src/wire/pairing.rs) | UKEY2 握手、双端确认、设备密钥与重连 |
 | [`src/settings.rs`](../src/settings.rs) | 用户配置文件、设备标识和系统凭据存储 |
 | [`src/session.rs`](../src/session.rs) | 会话管理、剪贴板协商和转发 |
 | [`src/clipboard.rs`](../src/clipboard.rs) | 系统剪贴板变更、文件分块传输和临时缓存 |
@@ -68,6 +72,9 @@ cargo test --locked
 
 在两台电脑上各打开一个空白文本编辑器，轮流用 Windows 和 Mac 作为主控机，检查以下操作。涉及多台接收机时，再连接一台电脑。
 
+- [ ] 在接收机发现主控机，核对两端的六位验证码。分别测试拒绝、取消、超时和双方确认，确认前不能传输输入。
+- [ ] 重启后更换主控机地址，验证已配对设备能以新地址连接。关闭发现后测试上次地址，移除设备后测试旧凭据失效。
+- [ ] 使用手动密钥连接旧版，确认更换手动密钥不会影响验证码配对。
 - [ ] 分别将接收机放在本机的左、右、上、下方，测试不同分辨率之间的往返定位。
 - [ ] 设置 25% 至 75% 的触发范围，验证边缘中间可以穿屏、两端不会误切换。恢复整条边后测试四角。
 - [ ] 把本机右边连到接收机上边，验证双向穿屏。断开接收机，确认该边不会切到其他设备，重连后无需重新指定。

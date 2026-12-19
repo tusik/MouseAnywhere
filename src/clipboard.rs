@@ -1,3 +1,4 @@
+use crate::i18n::Message;
 use crate::{
     platform::{clipboard_revision, has_file_list},
     wire::{Id, Key, Link, Packet, CHUNK, MAX_TEXT},
@@ -118,18 +119,18 @@ fn valid_name(name: &str) -> bool {
         })
 }
 
-fn check_manifest(items: &Manifest) -> Result<u64, &'static str> {
+fn check_manifest(items: &Manifest) -> Result<u64, Message> {
     if items.is_empty() || items.len() > MAX_FILES {
-        return Err("一次可复制 1 到 64 个普通文件");
+        return Err(Message::FileCount);
     }
     let mut total = 0;
     let mut names = HashSet::new();
     for (name, size) in items {
         if !valid_name(name) || !names.insert(name.to_lowercase()) {
-            return Err("文件名重复或不兼容，请重命名后再复制");
+            return Err(Message::DuplicateName);
         }
         if *size > MAX_BYTES - total {
-            return Err("文件总大小超过 512 MiB，请使用文件传输");
+            return Err(Message::TooLarge);
         }
         total += size;
     }
@@ -149,30 +150,30 @@ struct Batch {
 }
 
 impl Batch {
-    fn open(paths: Vec<PathBuf>) -> Result<(Manifest, Self), &'static str> {
+    fn open(paths: Vec<PathBuf>) -> Result<(Manifest, Self), Message> {
         if paths.len() > MAX_FILES {
-            return Err("一次最多复制 64 个文件");
+            return Err(Message::TooMany);
         }
         let mut items = Vec::new();
         let mut queue = VecDeque::new();
         for path in paths {
             if !path.is_absolute() {
-                return Err("仅支持本机文件");
+                return Err(Message::LocalOnly);
             }
             #[cfg(windows)]
             if !matches!(path.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)|std::path::Prefix::VerbatimDisk(_)))
             {
-                return Err("请先将网络文件保存到本机");
+                return Err(Message::NetworkFile);
             }
             let name = path
                 .file_name()
                 .and_then(|v| v.to_str())
-                .ok_or("无法识别文件名")?;
+                .ok_or(Message::InvalidName)?;
             if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                return Err("只支持普通文件，文件夹请先压缩");
+                return Err(Message::RegularOnly);
             }
-            let file = File::open(&path).map_err(|_| "无法读取复制的文件")?;
-            let size = file.metadata().map_err(|_| "无法读取文件大小")?.len();
+            let file = File::open(&path).map_err(|_| Message::ClipboardRead)?;
+            let size = file.metadata().map_err(|_| Message::SizeFailed)?.len();
             items.push((name.to_owned(), size));
             if size > 0 {
                 queue.push_back((file, size));
@@ -190,17 +191,17 @@ impl Batch {
         ))
     }
 
-    fn create(id: Id, items: Manifest) -> Result<(Self, Cache), &'static str> {
+    fn create(id: Id, items: Manifest) -> Result<(Self, Cache), Message> {
         let total = check_manifest(&items)?;
         let dir = tempfile::Builder::new()
             .prefix("MouseAnywhere-")
             .tempdir()
-            .map_err(|_| "无法创建剪贴板缓存")?;
+            .map_err(|_| Message::CacheFailed)?;
         let mut queue = VecDeque::new();
         let mut paths = Vec::new();
         for (name, size) in items {
             let path = dir.path().join(name);
-            let file = File::create_new(&path).map_err(|_| "无法创建临时文件，请检查文件名")?;
+            let file = File::create_new(&path).map_err(|_| Message::TempFileFailed)?;
             if size > 0 {
                 queue.push_back((file, size));
             }
@@ -254,25 +255,22 @@ pub struct FileSync {
     sending: Option<Batch>,
     awaiting: Option<Id>,
     receiving: Option<(Batch, Cache)>,
-    note: String,
+    note: Message,
 }
 
 impl FileSync {
     pub fn receiving(&self) -> bool {
         self.receiving.is_some()
     }
-    pub fn status(&self) -> String {
-        let (action, batch) = if let Some((b, _)) = &self.receiving {
-            ("接收", b)
-        } else if let Some(b) = &self.sending {
-            ("发送", b)
+    pub fn status(&self) -> Message {
+        let percent = |b: &Batch| b.done * 100 / b.total.max(1);
+        if let Some((batch, _)) = &self.receiving {
+            Message::ClipboardReceiving(percent(batch))
+        } else if let Some(batch) = &self.sending {
+            Message::ClipboardSending(percent(batch))
         } else {
-            return self.note.clone();
-        };
-        format!(
-            "文件剪贴板正在{action} · {}%",
-            batch.done * 100 / batch.total.max(1)
-        )
+            self.note.clone()
+        }
     }
 
     pub fn cancel(&mut self, link: &Link) {
@@ -283,7 +281,7 @@ impl FileSync {
             link.send(Packet::ClipResult(batch.id, false));
         }
         self.awaiting = None;
-        self.note.clear();
+        self.note = Message::Empty;
     }
 
     pub fn start(&mut self, paths: Vec<PathBuf>, link: &Link) {
@@ -294,7 +292,7 @@ impl FileSync {
                     self.sending = Some(batch);
                 }
             }
-            Err(msg) => self.note = msg.into(),
+            Err(msg) => self.note = msg,
         }
     }
 
@@ -316,9 +314,9 @@ impl FileSync {
                     link.send(Packet::ClipFinish(result.is_ok()));
                     if result.is_ok() {
                         self.awaiting = Some(batch.id);
-                        self.note = "等待对端写入剪贴板".into();
+                        self.note = Message::AwaitClipboard;
                     } else {
-                        self.note = "读取失败，请重新复制文件".into();
+                        self.note = Message::CopyFailed;
                     }
                     self.sending = None;
                     return;
@@ -338,7 +336,7 @@ impl FileSync {
                 match Batch::create(id, items) {
                     Ok(incoming) => self.receiving = Some(incoming),
                     Err(msg) => {
-                        self.note = msg.into();
+                        self.note = msg;
                         link.send(Packet::ClipResult(id, false));
                     }
                 }
@@ -350,7 +348,7 @@ impl FileSync {
                 if batch.write(&data).is_err() {
                     link.send(Packet::ClipResult(batch.id, false));
                     self.receiving = None;
-                    self.note = "文件剪贴板写入失败".into();
+                    self.note = Message::ClipboardWrite;
                 }
             }
             Packet::ClipFinish(ok) => {
@@ -360,11 +358,10 @@ impl FileSync {
                 let saved = ok && batch.queue.is_empty() && publish(cache);
                 link.send(Packet::ClipResult(batch.id, saved));
                 self.note = if saved {
-                    "文件已就绪，可以粘贴"
+                    Message::PasteReady
                 } else {
-                    "同步中断或剪贴板已变化，请重新复制"
-                }
-                .into();
+                    Message::CopyInterrupted
+                };
             }
             Packet::ClipResult(id, ok)
                 if self.awaiting == Some(id)
@@ -373,11 +370,10 @@ impl FileSync {
                 self.awaiting = None;
                 self.sending = None;
                 self.note = if ok {
-                    "对方已可粘贴文件"
+                    Message::PeerPasteReady
                 } else {
-                    "对端未接收，请重新复制文件"
-                }
-                .into();
+                    Message::CopyRejected
+                };
             }
             _ => (),
         }
@@ -446,7 +442,7 @@ mod tests {
         }
         tx.handle(acks.try_recv().unwrap(), &sender, |_| panic!());
         assert!(tx.awaiting.is_none());
-        assert_eq!(tx.status(), "对方已可粘贴文件");
+        assert_eq!(tx.status(), Message::PeerPasteReady);
         let path = cache.paths[0].clone();
         drop(cache);
         assert!(!path.exists());

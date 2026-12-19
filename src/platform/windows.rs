@@ -1,3 +1,4 @@
+use crate::i18n::Message;
 use crate::{
     router::Shared,
     wire::{Packet, Screen},
@@ -27,7 +28,7 @@ pub fn screen() -> Screen {
         }
     }
 }
-pub fn check_receiver_access() -> Result<(), String> {
+pub fn check_receiver_access() -> Result<(), Message> {
     Ok(())
 }
 pub fn clipboard_revision() -> u64 {
@@ -107,7 +108,7 @@ unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
 }
 
 // Keep the two low-level hooks on a dedicated message thread. Never do network I/O here.
-pub fn capture(router: Shared, stop: Arc<AtomicBool>) -> Result<(), String> {
+pub fn capture(router: Shared, stop: Arc<AtomicBool>) -> Result<(), Message> {
     unsafe {
         screen();
         ROUTE.set(Some(router));
@@ -130,7 +131,7 @@ pub fn capture(router: Shared, stop: Arc<AtomicBool>) -> Result<(), String> {
         KillTimer(null_mut(), timer);
         ROUTE.set(None);
         if !ok {
-            return Err("无法监听键鼠，请检查 Windows 权限".into());
+            return Err(Message::WindowsAccess);
         }
     }
     Ok(())

@@ -4,6 +4,8 @@
 <dict>
     <key>CFBundleIdentifier</key>
     <string>local.mouseanywhere.desktop</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
     <key>CFBundleName</key>
     <string>MouseAnywhere</string>
     <key>CFBundleExecutable</key>
@@ -12,7 +14,11 @@
     <string>APPL</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_mouseanywhere._tcp</string>
+    </array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>连接你配对的电脑，传输键鼠事件、文本和文件。</string>
+    <string>Find and pair nearby computers to share keyboard and mouse input, text and files.</string>
 </dict>
 </plist>

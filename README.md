@@ -9,64 +9,88 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/tusik/MouseAnywhere/releases/latest"><img src="https://img.shields.io/github/v/release/tusik/MouseAnywhere?label=version&amp;color=006f64" alt="MouseAnywhere 最新版本"></a>
+  <a href="https://github.com/tusik/MouseAnywhere/releases/latest"><img src="https://img.shields.io/github/v/release/tusik/MouseAnywhere?label=version&amp;labelColor=1d211c&amp;color=bdee63" alt="MouseAnywhere 最新版本"></a>
   <a href="https://github.com/tusik/MouseAnywhere/actions/workflows/build.yml"><img src="https://github.com/tusik/MouseAnywhere/actions/workflows/build.yml/badge.svg?branch=master" alt="Windows 与 macOS 构建状态"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-006f64" alt="MIT License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-bdee63?labelColor=1d211c" alt="MIT License"></a>
 </p>
 
 假设你的 Windows 电脑在左边，Mac 在右边。把鼠标移出 Windows 屏幕的右边缘，就能在 Mac 上点击、打字。想回到 Windows，往左移回来，或按一下 <kbd>F10</kbd>。
 
 **MouseAnywhere** 让同一局域网里的电脑共用一套键鼠。开启剪贴板同步后，还能在一台电脑上复制，在另一台上粘贴。
 
-![MouseAnywhere 屏幕排列示例，Mac mini 居中，左边是 PC，右边是笔记本](docs/images/layout.png)
+![MouseAnywhere 连接界面，主控机 Mac mini 位于 PC 和 MacBook 之间](docs/images/layout.png)
 
-<p align="center"><em>按桌上的位置排列电脑。图中的绿色线段标出了鼠标可以穿过的地方。</em></p>
+<p align="center"><em>按桌上的位置排列电脑。图中的绿色粗线标出了鼠标可以穿过的地方。</em></p>
 
 ## 快速开始
 
 连接键鼠的电脑叫**主控机**，由它控制的电脑叫**接收机**。Windows 和 Mac 都能当主控机，最多同时连接 8 台接收机。
 
-在每台电脑上安装同一版本的 MouseAnywhere。
+要使用下方的自动发现和验证码配对，请在每台电脑上安装 [v0.2.0.beta 预发布版](https://github.com/tusik/MouseAnywhere/releases/tag/v0.2.0.beta)。页面顶部的下载链接指向稳定版。
 
 - **Windows**　直接运行 `mouse-anywhere.exe`。如果防火墙弹出提示，只允许可信的专用网络。
 - **macOS**　解压后把 `MouseAnywhere.app` 移到「应用程序」。在 **系统设置 → 隐私与安全性 → 辅助功能** 中授权，作为主控机时还需检查 **输入监控**。授权后重启应用。当前发布包使用临时签名，未经 Apple 公证。
 
 ### 连接两台电脑
 
-1. **主控机**　选择 **共享本机键鼠**，点击 **开始共享**。记下本机的局域网 IPv4 地址，点击 **复制** 获取配对密钥。
-2. **接收机**　选择 **加入主控机**，填写主控机的地址和密钥，点击 **连接主控机**。
-3. **试着切换**　默认从主控机右边移出鼠标。若接收机在左边，就在主控机的 **屏幕排列** 中把它放到 **本机** 的 **左侧**。
+1. **开始共享**　在主控机选择 **共享本机键鼠**，点击 **开始共享**。
+2. **选择电脑**　在接收机选择 **加入主控机**，找到主控机的名称，点击 **加入**。
+3. **核对验证码**　确认两台电脑显示相同的六位数字，在主控机点击 **允许加入**，在接收机点击 **确认连接**。验证码 60 秒内有效。
+4. **试着切换**　把鼠标移出主控机右边缘。若接收机在左边，在主控机点 **调整排列**，把它放到 **本机** 的 **左侧**。
 
 > [!IMPORTANT]
-> 连接后，主控机就能操作接收机。请只在可信局域网中使用，私下传递配对密钥，别让它出现在公开截图里。
+> 连接后，主控机就能操作接收机。请只在可信局域网中使用。遇到陌生请求或两边验证码不一致，请拒绝。
 
 <details>
-<summary>对照截图查看两台电脑分别要填什么</summary>
+<summary>查看首次配对截图</summary>
 
-**主控机**　把「本机地址」和「配对密钥」发给接收机。图中是示例地址，请以你的电脑显示的地址为准。
+**主控机**　开始共享后，同一局域网中的电脑可以发现这台主控机。
 
-![主控机的共享本机键鼠界面](docs/images/host.png)
+![主控机开始共享](docs/images/host.png)
 
-**接收机**　在「主控地址」里只填 IPv4 地址，端口不用填。手动输入密钥时，请把两行连起来，共 64 个十六进制字符。
+**接收机**　从附近的主控机中选择要加入的电脑。
 
-![接收机的加入主控机界面](docs/images/receiver.png)
+![接收机发现附近主控机](docs/images/receiver.png)
+
+**核对验证码**　下图使用示例设备和验证码。每次配对时请核对你自己两台电脑上的数字。
+
+![主控机验证弹窗](docs/images/pair.png)
 
 </details>
 
-应用会记住配对信息和屏幕位置。下次打开时，分别点击 **开始共享** 和 **连接主控机** 即可。
+下次打开时，在主控机点击 **开始共享**，在接收机点击已配对电脑旁的 **连接** 即可。搜不到主控机或使用旧版时，可以[手动连接](docs/usage.md#找不到主控机怎么办)。
 
 ## 常用操作
 
 | 想做什么 | 怎么操作 |
 | --- | --- |
+| 管理已配对设备 | 在 **设置 → 设备管理** 中断开或移除设备，也可在主控机上关闭发现。 |
+| 切换界面语言 | 在右上角的 **设置 → 通用** 中选择 **跟随系统**、**简体中文** 或 **English**。默认跟随系统，中文系统显示简体中文，其他系统显示英文。手动选择后会自动保存。 |
 | 切到左边或右边的电脑 | 按 <kbd>F8</kbd> 向左，按 <kbd>F9</kbd> 向右。部分键盘需要同时按住 <kbd>Fn</kbd>。 |
 | 立即回到主控机 | 按 <kbd>F10</kbd>，即使关闭快捷键切换也能返回。 |
 | 用 Windows 键盘操作 Mac | 默认用 `Ctrl+C` 复制、`Ctrl+V` 粘贴。需要 Mac 的 `Control` 键时，按 `Win`。 |
-| 跨电脑复制文字 | 在两端的 **流转设置** 中开启 **同步文本剪贴板**，再复制文字。 |
-| 跨电脑复制文件 | 两端开启 **同步文件剪贴板**，复制后等对方显示「文件已就绪，可以粘贴」。仅限两台电脑，每批最多 64 个普通文件，合计不超过 512 MiB。 |
-| 单独发送文件 | 在 **文件传输** 中选中对方，点击 **选择文件**。对方可以另存为或拒绝。 |
+| 跨电脑复制文字 | 在两端的 **设置 → 剪贴板** 中开启 **同步文本剪贴板**，再复制文字。 |
+| 跨电脑复制文件 | 在两端的 **设置 → 剪贴板** 中开启 **同步文件剪贴板**，复制后等对方显示「文件已就绪，可以粘贴」。仅限两台电脑，每批最多 64 个普通文件，合计不超过 512 MiB。 |
+| 单独发送文件 | 连接后，在主页的 **文件传输** 中选中对方，点击 **选择文件**。对方可以另存为或拒绝。 |
 
 两种剪贴板同步默认关闭。开启后，新复制的内容会自动发送，包括密码、验证码或私人文件。只想偶尔发一个文件时，直接用 **文件传输** 即可。
+
+<details>
+<summary>查看屏幕排列、设备管理和文件传输截图</summary>
+
+**屏幕排列**　点击主页的「调整排列」，按桌上的实际位置摆放电脑。
+
+![屏幕排列设置，MacBook 位于本机右侧](docs/images/screens.png)
+
+**设备管理**　在「设置 → 设备管理」中查看已配对的电脑，断开连接或移除设备。
+
+![设备管理中显示一台在线电脑和一台离线电脑](docs/images/devices.png)
+
+**文件传输**　在主页选中接收方，点击「选择文件」。对方接受后，进度会显示在下方。
+
+![主控机正在向 MacBook 发送文件，传输进度为 64%](docs/images/transfer.png)
+
+</details>
 
 ## 帮助与贡献
 

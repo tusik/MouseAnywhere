@@ -1,3 +1,5 @@
+use crate::i18n::Message;
+use crate::wire::pairing::{Auth, Hub, Method};
 use crate::{
     clipboard::{Change, Clipboard, FileSync},
     platform::{self, Injector},
@@ -26,6 +28,8 @@ pub struct Config {
     pub positions: SharedPositions,
     pub name: String,
     pub key: Key,
+    pub method: Method,
+    pub hub: Hub,
     pub host: Option<SocketAddr>, // None starts a controller.
     pub options: Options,
 }
@@ -81,9 +85,9 @@ pub struct View {
     pub routes: Vec<(Id, Direction, Id, Direction)>,
     pub unreachable: Option<String>,
     pub active: Id,
-    pub status: String,
+    pub status: Message,
     pub clipboard_error: bool,
-    pub file_status: String,
+    pub file_status: Message,
 }
 
 pub struct Session {
@@ -95,7 +99,7 @@ pub struct Session {
 impl Session {
     pub fn launch(config: Config) -> Self {
         let state = Arc::new(Mutex::new(View {
-            status: "正在启动…".into(),
+            status: Message::Starting,
             ..Default::default()
         }));
         let stop = Arc::new(AtomicBool::new(false));
@@ -153,15 +157,20 @@ impl Drop for Peer {
     }
 }
 
-fn dial(addr: SocketAddr, config: &Config, size: Screen, tx: Sender<Event>) {
-    let (key, name, device) = (config.key, config.name.clone(), config.device);
+fn dial(addr: SocketAddr, config: &Config, size: Screen, tx: Sender<Event>, auth: Auth) {
+    let (name, device) = (config.name.clone(), config.device);
+    let error = match auth.method {
+        Method::Manual => Message::PairFailed,
+        Method::Resume(_) => Message::ResumeFailed,
+        Method::Pair(_) => Message::PairCancelled,
+    };
     thread::spawn(move || {
         let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_secs(4)) else {
-            let _ = tx.send(Event::Failed("连接失败，请检查地址、局域网及防火墙".into()));
+            let _ = tx.send(Event::Failed(Message::ConnectFailed));
             return;
         };
-        if wire::connect(s, false, key, name, size, device, tx.clone()).is_err() {
-            let _ = tx.send(Event::Failed("配对失败，请确认密钥和软件版本".into()));
+        if wire::connect(s, auth, name, size, device, tx.clone()).is_err() {
+            let _ = tx.send(Event::Failed(error));
         }
     });
 }
@@ -172,20 +181,21 @@ fn accept(
     size: Screen,
     tx: &Sender<Event>,
     count: &Arc<AtomicUsize>,
+    auth: &Auth,
 ) {
     if count.load(Ordering::Acquire) >= 8 {
         return;
     }
     if let Ok((s, _)) = listener.accept() {
         let tx = tx.clone();
-        let key = config.key;
+        let auth = auth.clone();
         let device = config.device;
         let name = config.name.clone();
         let count = count.clone();
         count.fetch_add(1, Ordering::AcqRel);
         thread::spawn(move || {
             if s.set_nonblocking(false).is_ok() {
-                let _ = wire::connect(s, true, key, name, size, device, tx);
+                let _ = wire::connect(s, auth, name, size, device, tx);
             }
             count.fetch_sub(1, Ordering::AcqRel);
         });
@@ -269,19 +279,19 @@ impl Runtime {
         }
     }
 
-    fn file_status(&self) -> String {
+    fn file_status(&self) -> Message {
         if !self.files_enabled || self.peers.is_empty() {
-            return String::new();
+            return Message::Empty;
         }
         if self.peers.len() != 1 {
-            return "多台接收机在线，文件剪贴板已暂停".into();
+            return Message::MultiPeer;
         }
         if self.file_peer().is_none() {
-            return "请在对端更新程序并开启文件剪贴板".into();
+            return Message::EnableFiles;
         }
         let status = self.files.status();
         if status.is_empty() {
-            "已连接，可复制普通文件".into()
+            Message::FilesReady
         } else {
             status
         }
@@ -367,7 +377,7 @@ impl Runtime {
             }
         }
     }
-    fn event(&mut self, event: Event) -> Result<(), String> {
+    fn event(&mut self, event: Event) -> Result<(), Message> {
         match event {
             Event::Failed(msg) => return Err(msg),
             Event::Joined(id, name, size, link, device) => {
@@ -402,12 +412,12 @@ impl Runtime {
                 }
                 self.announce_files();
             }
-            Event::Left(id, msg) => {
+            Event::Left(id) => {
                 self.peers.remove(&id);
                 self.files = FileSync::default();
                 self.announce_files();
                 if !self.host {
-                    return Err(msg);
+                    return Err(Message::Disconnected);
                 }
                 self.router.lock().unwrap().remove(id);
             }
@@ -503,11 +513,11 @@ impl Runtime {
             })
             .collect();
         let status = match (self.host, self.peers.is_empty(), self.focused) {
-            (true, true, _) => "等待其他电脑加入".into(),
-            (true, false, _) => format!("已连接 {} 台电脑", self.peers.len()),
-            (false, true, _) => "正在连接主控机…".into(),
-            (false, false, true) => "正在接收键鼠输入".into(),
-            (false, false, false) => "已连接主控机".into(),
+            (true, true, _) => Message::Waiting,
+            (true, false, _) => Message::Connected(self.peers.len()),
+            (false, true, _) => Message::Connecting,
+            (false, false, true) => Message::ReceivingInput,
+            (false, false, false) => Message::ConnectedToHost,
         };
         let unreachable = peers
             .iter()
@@ -530,7 +540,7 @@ fn run(
     commands: Receiver<Command>,
     view: &Mutex<View>,
     stop: &Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     // Only the receiver posts events. The controller tests its actual event tap in capture().
     if config.host.is_some() {
         platform::check_receiver_access()?;
@@ -556,13 +566,22 @@ fn run(
         focused: false,
     };
     runtime.update(config.options);
+    let auth = Auth {
+        host,
+        manual: config.key,
+        hub: config.hub.clone(),
+        method: config.method,
+        stop: stop.clone(),
+    };
     let listener = if let Some(addr) = config.host {
-        dial(addr, &config, size, tx.clone());
+        dial(addr, &config, size, tx.clone(), auth.clone());
         None
     } else {
         let socket = TcpListener::bind(("0.0.0.0", PORT))
-            .map_err(|e| format!("无法监听端口 {PORT}，{e}"))?;
-        socket.set_nonblocking(true).map_err(|e| e.to_string())?;
+            .map_err(|e| Message::ListenFailed(PORT, e.to_string()))?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|e| Message::ListenFailed(PORT, e.to_string()))?;
         let stop = stop.clone();
         let errors = tx.clone();
         thread::spawn(move || {
@@ -577,7 +596,7 @@ fn run(
     let mut last_view = Instant::now() - Duration::from_secs(1);
     while !stop.load(Ordering::Acquire) {
         if let Some(socket) = &listener {
-            accept(socket, &config, size, &tx, &sessions);
+            accept(socket, &config, size, &tx, &sessions, &auth);
         }
         for cmd in commands.try_iter() {
             runtime.command(cmd);
@@ -666,7 +685,7 @@ mod tests {
         );
         app.command(Command::Edges(rules));
         assert!(app.view("host").routes.contains(&(LOCAL, Right, 2, Down)));
-        app.event(Event::Left(2, String::new())).unwrap();
+        app.event(Event::Left(2)).unwrap();
         assert!(!app.router.lock().unwrap().motion(799, 300, 1, 0));
         let _b = join(&mut app, 42, "B2", Some([2; 16]));
         let mut router = app.router.lock().unwrap();
@@ -683,7 +702,7 @@ mod tests {
             ..Default::default()
         }));
         let _a = join(&mut app, 1, "A", None);
-        app.event(Event::Left(1, String::new())).unwrap();
+        app.event(Event::Left(1)).unwrap();
         app.command(Command::Update(Options::default()));
         let _b = join(&mut app, 2, "B", None);
         let _a = join(&mut app, 3, "A", None);
@@ -729,7 +748,7 @@ mod tests {
         let _a = join(&mut app, 1, "A", None);
         let _b = join(&mut app, 2, "B", None);
         let _c = join(&mut app, 3, "C", None);
-        app.event(Event::Left(1, String::new())).unwrap();
+        app.event(Event::Left(1)).unwrap();
         app.command(Command::Place(3, LOCAL, Direction::Up));
         let _a = join(&mut app, 4, "A", None);
         assert_eq!(
@@ -743,7 +762,7 @@ mod tests {
         let mut app = controller();
         let _a = join(&mut app, 1, "A", None);
         let _b = join(&mut app, 2, "B", None);
-        app.event(Event::Left(1, String::new())).unwrap();
+        app.event(Event::Left(1)).unwrap();
         assert_eq!(app.router.lock().unwrap().layout()[1].1, (1, 0));
         let _a = join(&mut app, 3, "A", None);
         assert_eq!(
@@ -751,7 +770,7 @@ mod tests {
             vec![(LOCAL, (0, 0)), (2, (2, 0)), (3, (1, 0))]
         );
         app.command(Command::ResetLayout);
-        app.event(Event::Left(2, String::new())).unwrap();
+        app.event(Event::Left(2)).unwrap();
         let _b = join(&mut app, 4, "B", None);
         assert_eq!(
             app.router.lock().unwrap().layout(),
@@ -791,7 +810,7 @@ mod tests {
             .unwrap();
         assert_eq!(app.file_peer(), None);
         assert_eq!(rx.try_recv().unwrap(), Packet::FileSync(false));
-        app.event(Event::Left(2, "".into())).unwrap();
+        app.event(Event::Left(2)).unwrap();
         assert_eq!(rx.try_recv().unwrap(), Packet::FileSync(true));
         assert_eq!(app.file_peer(), Some(1));
         app.event(Event::Message(1, Packet::FileSync(false)))

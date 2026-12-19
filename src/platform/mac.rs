@@ -1,3 +1,4 @@
+use crate::i18n::Message;
 use crate::{
     router::Shared,
     wire::{Packet, Screen},
@@ -113,11 +114,11 @@ pub fn has_file_list() -> bool {
             .is_some_and(|types| types.containsObject(unsafe { NSPasteboardTypeFileURL }))
     })
 }
-pub fn check_receiver_access() -> Result<(), String> {
+pub fn check_receiver_access() -> Result<(), Message> {
     if unsafe { CGPreflightPostEventAccess() } {
         Ok(())
     } else {
-        Err("macOS 未允许当前程序发送键鼠事件。请点「检查权限」核对程序路径和控制权限，再重试连接。".into())
+        Err(Message::MacAccess)
     }
 }
 
@@ -203,7 +204,7 @@ unsafe extern "C" fn callback(_: Ref, kind: u32, event: Ref, user: Ref) -> Ref {
     }
 }
 
-pub fn capture(router: Shared, stop: Arc<AtomicBool>) -> Result<(), String> {
+pub fn capture(router: Shared, stop: Arc<AtomicBool>) -> Result<(), Message> {
     unsafe {
         let mut ctx = Context {
             router,
@@ -215,18 +216,18 @@ pub fn capture(router: Shared, stop: Arc<AtomicBool>) -> Result<(), String> {
         ctx.tap = CGEventTapCreate(1, 0, 0, mask, callback, (&mut ctx as *mut Context).cast());
         if ctx.tap.is_null() {
             let reason = if !CGPreflightPostEventAccess() {
-                "当前程序未获键鼠控制权限，请点「检查权限」核对程序路径。"
+                Message::MacControl
             } else if !CGPreflightListenEventAccess() {
-                "键鼠控制权限已通过，请核对「输入监控」并重启应用。"
+                Message::MacMonitor
             } else {
-                "系统权限预检已通过，请在已登录且未锁屏的桌面重试。"
+                Message::MacLocked
             };
-            return Err(format!("无法创建键鼠监听。{reason}"));
+            return Err(reason);
         }
         let source = CFMachPortCreateRunLoopSource(null_mut(), ctx.tap, 0);
         if source.is_null() {
             CFRelease(ctx.tap);
-            return Err("无法创建输入监听".into());
+            return Err(Message::MacListener);
         }
         let run = CFRunLoopGetCurrent();
         CFRunLoopAddSource(run, source, kCFRunLoopDefaultMode);

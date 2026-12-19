@@ -1,4 +1,5 @@
 use crate::{
+    i18n::{Language, Message},
     router::{Cell, EdgeRules},
     session::Options,
     wire::{DeviceId, Key},
@@ -20,6 +21,9 @@ pub type SharedPositions = Arc<Mutex<Positions>>;
 #[serde(default)]
 pub struct Preferences {
     pub device: DeviceId,
+    pub discoverable: bool,
+    pub pairs: Vec<crate::wire::pairing::Record>,
+    pub language: Language,
     pub host: bool,
     pub name: String,
     pub ip: String,
@@ -47,6 +51,9 @@ impl Default for Preferences {
             });
         Self {
             device: rand::random(),
+            discoverable: true,
+            pairs: Vec::new(),
+            language: Language::System,
             host: true,
             name: name.chars().take(24).collect(),
             ip: String::new(),
@@ -63,7 +70,7 @@ impl Default for Preferences {
     }
 }
 
-pub fn path() -> io::Result<PathBuf> {
+pub fn path() -> Result<PathBuf, Message> {
     #[cfg(windows)]
     let root = env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(target_os = "macos")]
@@ -71,7 +78,7 @@ pub fn path() -> io::Result<PathBuf> {
         env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"));
     let root = root
         .filter(|p| p.is_absolute())
-        .ok_or_else(|| io::Error::other("找不到用户配置目录"))?;
+        .ok_or(Message::SettingsUnavailable)?;
     Ok(root.join("MouseAnywhere/settings.json"))
 }
 
@@ -97,9 +104,7 @@ impl Preferences {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| io::Error::other("配置路径无效"))?;
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         fs::create_dir_all(parent)?;
         let mut file = NamedTempFile::new_in(parent)?;
         serde_json::to_writer_pretty(file.as_file_mut(), self)?;
@@ -117,7 +122,7 @@ pub struct Credential {
     entry: Option<keyring::Entry>,
     pub value: String,
     saved: String,
-    pub error: Option<&'static str>,
+    pub error: Option<Message>,
 }
 
 impl Credential {
@@ -137,7 +142,7 @@ impl Credential {
             Some(Err(keyring::Error::NoEntry)) => String::new(),
             _ => {
                 // Do not replace an existing key if the keychain was locked or inaccessible.
-                error = Some("无法读取系统凭据，本次密钥不会保存。请检查系统权限后重启。");
+                error = Some(Message::CredentialRead);
                 entry = None;
                 String::new()
             }
@@ -171,7 +176,7 @@ impl Credential {
         if result.is_ok() || (key.is_empty() && matches!(result, Err(keyring::Error::NoEntry))) {
             self.saved = key.to_owned();
         } else {
-            self.error = Some("系统凭据更新失败，重启后可能仍使用旧密钥。");
+            self.error = Some(Message::CredentialWrite);
         }
     }
 }
@@ -188,6 +193,7 @@ mod tests {
         let path = dir.path().join("app/settings.json");
         let mut prefs = Preferences::load(&path).unwrap();
         prefs.save(&path).unwrap();
+        prefs.language = Language::English;
         prefs.host = false;
         prefs.name = "工作电脑".into();
         prefs.ip = "192.168.1.11".into();
@@ -242,6 +248,7 @@ mod tests {
         )
         .unwrap();
         let prefs = Preferences::load(&path).unwrap();
+        assert_eq!(prefs.language, Language::System);
         assert!(prefs.options == Options::default());
         assert_eq!(prefs.positions.len(), 1);
         assert_eq!(prefs.positions["a"], (1, 0));

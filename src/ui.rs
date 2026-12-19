@@ -1,9 +1,14 @@
 use crate::{
+    discovery::Discovery,
+    i18n::{Language, Locale, Message},
     router::{Cell, Direction, EdgeRange, EdgeRules, ScreenEdge, LOCAL},
     session::{Command, Config, DeviceView, Session, View, PORT},
     settings::{self, Credential, Preferences, SharedPositions},
     transfer::readable_size,
-    wire::Id,
+    wire::{
+        pairing::{Hub, Method},
+        DeviceId, Id,
+    },
 };
 use eframe::egui::*;
 use std::{
@@ -11,28 +16,69 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TEAL: Color32 = Color32::from_rgb(0, 111, 100);
-const INK: Color32 = Color32::from_rgb(23, 43, 55);
-const MUTED: Color32 = Color32::from_rgb(84, 106, 119);
-const LINE: Color32 = Color32::from_rgb(217, 228, 231);
-const PALE: Color32 = Color32::from_rgb(224, 245, 239);
-const BG: Color32 = Color32::from_rgb(244, 248, 249);
-const WHITE: Color32 = Color32::WHITE;
-const RED: Color32 = Color32::from_rgb(172, 50, 40);
+mod pairing;
+mod theme;
+use theme::*;
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum Page {
+    Home,
+    General,
+    Devices,
+    Screens,
+    Switching,
+    Clipboard,
+}
+
+impl Page {
+    fn settings(host: bool) -> &'static [Self] {
+        if host {
+            &[
+                Self::General,
+                Self::Devices,
+                Self::Screens,
+                Self::Switching,
+                Self::Clipboard,
+            ]
+        } else {
+            &[Self::General, Self::Devices, Self::Clipboard]
+        }
+    }
+
+    fn label(self, lang: Locale) -> &'static str {
+        match self {
+            Self::Home => lang.text("返回主页", "Back to home"),
+            Self::Devices => lang.text("设备管理", "Devices"),
+            Self::General => lang.text("通用", "General"),
+            Self::Screens => lang.text("屏幕排列", "Screen layout"),
+            Self::Switching => lang.text("切换与快捷键", "Switching"),
+            Self::Clipboard => lang.text("剪贴板", "Clipboard"),
+        }
+    }
+}
 
 pub struct App {
     prefs: Preferences,
+    locale: Locale,
     saved: Option<Preferences>,
     positions: SharedPositions,
     path: Option<std::path::PathBuf>,
     last_save: Instant,
-    save_error: Option<String>,
+    save_error: Option<Message>,
     addresses: Vec<String>,
     key: Credential,
     code: Credential,
+    hub: Hub,
+    discovery: Option<mdns_sd::Result<Discovery>>,
+    manual: bool,
+    removing: Option<DeviceId>,
+    last_prompt: Option<Instant>,
+    pair_storage_error: bool,
     show_key: bool,
+    page: Page,
+    show_edges: bool,
     session: Option<Session>,
-    error: String,
+    error: Message,
     copied: Option<Instant>,
     #[cfg(target_os = "macos")]
     access: Option<crate::platform::AccessReport>,
@@ -58,28 +104,7 @@ fn setup(ctx: &Context) {
         }
     }
     ctx.set_fonts(fonts);
-    let mut v = Visuals::light();
-    v.override_text_color = Some(INK);
-    v.widgets.inactive.bg_fill = BG;
-    v.widgets.inactive.weak_bg_fill = BG;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0f32, LINE);
-    v.widgets.hovered.weak_bg_fill = PALE;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0f32, TEAL);
-    v.extreme_bg_color = BG;
-    v.selection.bg_fill = TEAL;
-    v.selection.stroke = Stroke::new(1.0f32, WHITE);
-    v.text_cursor.stroke.color = TEAL;
-    v.panel_fill = BG;
-    ctx.set_theme(Theme::Light);
-    ctx.all_styles_mut(|s| {
-        s.visuals = v.clone();
-        s.spacing.item_spacing = vec2(9., 9.);
-        s.spacing.button_padding = vec2(12., 7.);
-        s.spacing.interact_size.y = 30.;
-        for t in [TextStyle::Body, TextStyle::Button] {
-            s.text_styles.insert(t, FontId::proportional(15.));
-        }
-    });
+    theme::apply(ctx);
 }
 
 fn text(s: impl Into<String>, size: f32, color: Color32) -> RichText {
@@ -91,43 +116,101 @@ fn note(ui: &mut Ui, s: impl Into<String>) {
 fn title(ui: &mut Ui, s: &str) {
     ui.label(text(s, 18., INK).strong());
 }
-fn card() -> Frame {
-    Frame::new()
-        .fill(WHITE)
-        .inner_margin(20)
-        .corner_radius(14)
-        .stroke(Stroke::new(1.0f32, LINE))
+fn inline_action(ui: &mut Ui, label: &str) -> Response {
+    ui.link(text(label, 14., ACCENT))
 }
-fn action(ui: &mut Ui, label: &str, color: Color32) -> bool {
-    ui.add_sized(
-        [ui.available_width(), 40.],
-        Button::new(text(label, 15., WHITE).strong())
-            .fill(color)
-            .corner_radius(8),
-    )
-    .clicked()
-}
-fn toggle(ui: &mut Ui, checked: &mut bool, label: &str, detail: &str) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::click());
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    if response.clicked() {
-        *checked = !*checked;
-    }
-    let p = ui.painter();
-    let r = Rect::from_center_size(pos2(rect.right() - 20., rect.center().y), vec2(40., 23.));
-    p.rect_filled(
-        r,
-        12,
-        if *checked {
-            TEAL
-        } else {
-            Color32::from_rgb(182, 197, 205)
+
+fn field_label(ui: &mut Ui, label: &str, width: f32) {
+    ui.allocate_ui_with_layout(
+        vec2(width, 30.),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            ui.label(text(label, 15., MUTED));
         },
     );
+}
+
+fn primary_action(ui: &mut Ui, label: &str) -> bool {
+    action_button(ui, label, [ui.available_width(), 40.])
+}
+
+fn action_button(ui: &mut Ui, label: &str, size: [f32; 2]) -> bool {
+    let background = ui.painter().add(Shape::Noop);
+    let response = ui.add_sized(
+        size,
+        Button::new(text(label, 15., Color32::WHITE).strong()).frame(false),
+    );
+    let fill = if response.is_pointer_button_down_on() {
+        ACTION_PRESSED
+    } else if response.hovered() {
+        ACTION_HOVER
+    } else {
+        ACTION
+    };
+    ui.painter()
+        .set(background, Shape::rect_filled(response.rect, 5, fill));
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect.expand(2.),
+            7,
+            Stroke::new(1.5f32, FOCUS),
+            StrokeKind::Outside,
+        );
+    }
+    response.clicked()
+}
+
+fn tab(ui: &mut Ui, width: f32, label: &str, selected: bool) -> bool {
+    let color = if selected { INK } else { MUTED };
+    let response = ui.add_sized(
+        [width, 34.],
+        Button::new(text(label, 15., color)).frame(false),
+    );
+    let line = if selected {
+        Stroke::new(2.0f32, FOCUS)
+    } else if response.hovered() || response.has_focus() {
+        Stroke::new(1.0f32, ACCENT)
+    } else {
+        Stroke::new(1.0f32, LINE)
+    };
+    ui.painter()
+        .hline(response.rect.x_range(), response.rect.bottom(), line);
+    response.clicked()
+}
+
+fn divider(ui: &mut Ui) {
+    ui.add(Separator::default().horizontal().spacing(10.));
+}
+
+fn toggle(ui: &mut Ui, checked: &mut bool, label: &str, detail: &str) -> bool {
+    let (rect, mut response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::click());
+    if response.clicked() {
+        *checked = !*checked;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *checked, label)
+    });
+    let t = ui
+        .ctx()
+        .animate_bool(ui.make_persistent_id(label), *checked);
+    let p = ui.painter();
+    let r = Rect::from_center_size(pos2(rect.right() - 18., rect.center().y), vec2(36., 20.));
+    p.rect_filled(r, 10, TRACK.lerp_to_gamma(ACTION, t));
+    if response.hovered() || response.has_focus() {
+        p.rect_stroke(
+            r.expand(2.),
+            12,
+            Stroke::new(1.0f32, ACCENT),
+            StrokeKind::Outside,
+        );
+    }
     p.circle_filled(
-        r.center() + vec2(if *checked { 8.5 } else { -8.5 }, 0.),
-        8.5,
-        WHITE,
+        pos2(r.left() + 10. + 16. * t, r.center().y),
+        7.,
+        PANEL.lerp_to_gamma(LIME, t),
     );
     p.text(
         rect.left_top(),
@@ -137,10 +220,10 @@ fn toggle(ui: &mut Ui, checked: &mut bool, label: &str, detail: &str) -> bool {
         INK,
     );
     p.text(
-        rect.left_bottom(),
+        rect.left_bottom() - vec2(0., 4.),
         Align2::LEFT_BOTTOM,
         detail,
-        FontId::proportional(12.5),
+        FontId::proportional(13.),
         MUTED,
     );
     response.clicked()
@@ -175,35 +258,41 @@ fn mark_edge(p: &Painter, rect: Rect, dir: Direction, range: EdgeRange) {
     let point = |percent: u8| a + (b - a) * (f32::from(percent) / 100.);
     p.line_segment(
         [point(range.start), point(range.end)],
-        Stroke::new(4.0f32, Color32::from_rgb(0, 178, 144)),
+        Stroke::new(4.0f32, EDGE),
     );
 }
 
-fn side_name(side: Direction) -> &'static str {
+fn side_name(lang: Locale, side: Direction) -> &'static str {
     match side {
-        Direction::Left => "左边",
-        Direction::Right => "右边",
-        Direction::Up => "上边",
-        Direction::Down => "下边",
+        Direction::Left => lang.text("左边", "Left"),
+        Direction::Right => lang.text("右边", "Right"),
+        Direction::Up => lang.text("上边", "Top"),
+        Direction::Down => lang.text("下边", "Bottom"),
     }
 }
 
-fn short_label(s: &str, limit: usize) -> String {
-    let mut label: String = s.chars().take(limit).collect();
-    if label.len() < s.len() {
-        label.push('…');
-    }
-    label
+// Fit by rendered width so Latin and CJK device names get the same space.
+fn device_combo(ui: &Ui, key: &str, label: &str, width: f32) -> ComboBox {
+    let spacing = ui.spacing();
+    let available =
+        width - 2. * spacing.button_padding.x - spacing.icon_spacing - spacing.icon_width;
+    let text = WidgetText::from(label).into_galley(
+        ui,
+        Some(TextWrapMode::Truncate),
+        available,
+        TextStyle::Button,
+    );
+    ComboBox::from_id_salt(key).width(width).selected_text(text)
 }
 
-fn side_picker(ui: &mut Ui, key: &str, side: &mut Direction) -> bool {
+fn side_picker(lang: Locale, ui: &mut Ui, key: &str, side: &mut Direction) -> bool {
     let old = *side;
     ComboBox::from_id_salt(key)
         .width(74.)
-        .selected_text(side_name(old))
+        .selected_text(side_name(lang, old))
         .show_ui(ui, |ui| {
             for d in Direction::ALL {
-                ui.selectable_value(side, d, side_name(d));
+                ui.selectable_value(side, d, side_name(lang, d));
             }
         });
     old != *side
@@ -212,6 +301,7 @@ fn side_picker(ui: &mut Ui, key: &str, side: &mut Direction) -> bool {
 // A temporary fallback while the preferred computer is offline must not
 // replace the user's selection when devices connect in a different order.
 fn device_picker<'a>(
+    lang: Locale,
     ui: &mut Ui,
     key: &str,
     peers: &'a [DeviceView],
@@ -227,40 +317,36 @@ fn device_picker<'a>(
         .unwrap();
     let label = |p: &'a DeviceView| {
         if p.id == LOCAL {
-            "本机"
+            lang.text("本机", "Local")
         } else {
             p.name.as_str()
         }
     };
-    ComboBox::from_id_salt(key)
-        .width(width)
-        .selected_text(label(current).chars().take(8).collect::<String>())
-        .show_ui(ui, |ui| {
-            for peer in choices {
-                if ui
-                    .selectable_label(current.id == peer.id, label(peer))
-                    .clicked()
-                {
-                    preferred.clone_from(&peer.identity);
-                    current = peer;
-                }
+    device_combo(ui, key, label(current), width).show_ui(ui, |ui| {
+        for peer in choices {
+            if ui
+                .selectable_label(current.id == peer.id, label(peer))
+                .clicked()
+            {
+                preferred.clone_from(&peer.identity);
+                current = peer;
             }
-        });
+        }
+    });
     current
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup(&cc.egui_ctx);
-        let loaded =
-            settings::path().and_then(|path| Preferences::load(&path).map(|prefs| (path, prefs)));
+        let loaded = settings::path().and_then(|path| {
+            Preferences::load(&path)
+                .map(|prefs| (path, prefs))
+                .map_err(|e| Message::SettingsRead(e.to_string()))
+        });
         let (path, mut prefs, save_error) = match loaded {
             Ok((path, prefs)) => (Some(path), prefs, None),
-            Err(e) => (
-                None,
-                Preferences::default(),
-                Some(format!("无法读取设置，本次使用默认值并保留原文件。{e}")),
-            ),
+            Err(e) => (None, Preferences::default(), Some(e)),
         };
         let mut addresses: Vec<_> = local_ip_address::list_afinet_netifas()
             .unwrap_or_default()
@@ -275,15 +361,19 @@ impl App {
         addresses.dedup();
         let addresses: Vec<_> = addresses.into_iter().map(|ip| ip.to_string()).collect();
         if !addresses.contains(&prefs.ip) {
-            prefs.ip = addresses
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "请查看本机 IPv4".into());
+            prefs.ip = addresses.first().cloned().unwrap_or_default();
         }
         let mut app = Self {
             path,
             save_error,
             positions: std::sync::Arc::new(std::sync::Mutex::new(prefs.positions.clone())),
+            locale: prefs.language.resolve(),
+            hub: Hub::load(&prefs.pairs, prefs.discoverable),
+            discovery: None,
+            manual: false,
+            removing: None,
+            last_prompt: None,
+            pair_storage_error: false,
             prefs,
             saved: None,
             last_save: Instant::now(),
@@ -291,8 +381,10 @@ impl App {
             key: Credential::load(true),
             code: Credential::load(false),
             show_key: false,
+            page: Page::Home,
+            show_edges: false,
             session: None,
-            error: String::new(),
+            error: Message::Empty,
             copied: None,
             #[cfg(target_os = "macos")]
             access: None,
@@ -302,6 +394,7 @@ impl App {
     }
     fn save_settings(&mut self) {
         self.last_save = Instant::now();
+        self.pair_storage_error = self.hub.sync(&mut self.prefs.pairs);
         self.key.save();
         self.code.save();
         let Some(path) = &self.path else { return };
@@ -319,23 +412,27 @@ impl App {
                 self.saved = Some(self.prefs.clone());
                 self.save_error = None;
             }
-            Err(e) => self.save_error = Some(format!("设置未保存。{e}")),
+            Err(e) => self.save_error = Some(Message::SettingsWrite(e.to_string())),
         }
     }
-    fn start(&mut self) -> Result<(), String> {
+    fn launch(&mut self, method: Method) {
+        self.show_key = false;
+        self.error = self.start(method).err().unwrap_or_default();
+    }
+    fn start(&mut self, method: Method) -> Result<(), Message> {
         self.session = None;
         #[cfg(target_os = "macos")]
         {
             self.access = None;
         }
         let name = self.prefs.name.trim().to_owned();
-        if name.is_empty() || name.chars().any(char::is_control) {
-            return Err("请输入电脑名称".into());
+        if !crate::wire::valid_name(&name) {
+            return Err(Message::NameRequired);
         }
         let (host, key) = if self.prefs.host {
             (
                 None,
-                settings::parse_key(&self.key.value).ok_or("本机密钥无效")?,
+                settings::parse_key(&self.key.value).ok_or(Message::InvalidKey)?,
             )
         } else {
             let addr = self
@@ -343,12 +440,17 @@ impl App {
                 .addr
                 .trim()
                 .parse::<Ipv4Addr>()
-                .map_err(|_| "请输入主控机 IPv4 地址")?;
-            let key = settings::parse_key(&self.code.value).ok_or("请输入 64 位配对密钥")?;
+                .map_err(|_| Message::HostRequired)?;
+            let key = match (method, settings::parse_key(&self.code.value)) {
+                (Method::Manual, None) => return Err(Message::KeyRequired),
+                (_, key) => key.unwrap_or_default(),
+            };
             (Some(SocketAddr::new(IpAddr::V4(addr), PORT)), key)
         };
         self.save_settings();
         self.session = Some(Session::launch(Config {
+            method,
+            hub: self.hub.clone(),
             edges: self.prefs.edges.clone(),
             device: self.prefs.device,
             positions: self.positions.clone(),
@@ -364,60 +466,100 @@ impl App {
             s.command(c)
         }
     }
-    fn header(&self, ui: &mut Ui, view: &View, running: bool) {
+    fn navigate(&mut self, page: Page) {
+        self.show_key = false;
+        self.removing = None;
+        self.page = page;
+    }
+
+    fn header(&mut self, ui: &mut Ui, view: &View, running: bool) {
+        let lang = self.locale;
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(38., 38.), Sense::hover());
-            ui.painter().rect_filled(r, 11, TEAL);
-            cursor(ui.painter(), r.min + vec2(9., 8.), 1.1, WHITE);
+            ui.painter().rect_filled(r, 10, LIME);
+            cursor(ui.painter(), r.min + vec2(9., 8.), 1.1, INK);
             ui.label(text("MouseAnywhere", 23., INK).strong());
-            ui.label(text(crate::VERSION, 14., MUTED));
+            ui.label(text(crate::version_label(), 13., MUTED).monospace());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                Frame::new()
-                    .corner_radius(20)
-                    .inner_margin(Margin::symmetric(13, 7))
-                    .fill(if running { PALE } else { WHITE })
-                    .show(ui, |ui| {
-                        ui.label(text(
-                            if running {
-                                format!("●  {}", view.status)
-                            } else {
-                                "●  未连接".into()
-                            },
-                            13.,
-                            if running { TEAL } else { MUTED },
-                        ));
-                    });
+                let (target, label) = if self.page == Page::Home {
+                    (Page::General, lang.text("设置", "Settings"))
+                } else if view.peers.iter().any(|p| p.progress.offer.is_some()) {
+                    (
+                        Page::Home,
+                        lang.text("收到文件 · 返回主页", "File offer · Back"),
+                    )
+                } else {
+                    (Page::Home, Page::Home.label(lang))
+                };
+                if ui.button(text(label, 15., INK)).clicked() {
+                    self.navigate(target);
+                }
+                if self.prefs.host
+                    && view.active != LOCAL
+                    && inline_action(ui, lang.text("回到本机  F10", "Return here  F10")).clicked()
+                {
+                    self.send(Command::Home);
+                }
+                ui.separator();
+                if running {
+                    ui.label(text(
+                        format!("●  {}", view.status.render(self.locale)),
+                        14.,
+                        if view.peers.len() >= 2 {
+                            SUCCESS
+                        } else {
+                            ACCENT
+                        },
+                    ));
+                } else {
+                    note(ui, self.locale.text("●  未连接", "●  Offline"));
+                }
             });
         });
     }
 
     fn layout(&mut self, ui: &mut Ui, view: &View, running: bool) {
-        card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+        let lang = self.locale;
+        ui.vertical(|ui| {
+            let editing = self.page == Page::Screens;
             let editable = running && self.prefs.host && view.peers.len() >= 2;
             ui.horizontal(|ui| {
                 title(
                     ui,
                     if self.prefs.host {
-                        "屏幕排列"
+                        lang.text("屏幕排列", "Screen layout")
                     } else {
-                        "连接示意"
+                        lang.text("连接示意", "Connection preview")
                     },
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if editable && ui.small_button("恢复横排").clicked() {
+                    if !editing {
+                        if self.prefs.host
+                            && inline_action(ui, lang.text("调整排列", "Edit layout")).clicked()
+                        {
+                            self.navigate(Page::Screens);
+                        }
+                        return;
+                    }
+                    if editable
+                        && inline_action(ui, lang.text("恢复横排", "Reset to row")).clicked()
+                    {
                         self.send(Command::ResetLayout);
                     }
                     note(
                         ui,
                         if editable && !self.prefs.options.edge {
-                            "屏幕边缘切换已关闭"
+                            lang.text("屏幕边缘切换已关闭", "Edge switching is off")
                         } else if editable {
-                            "绿色线段表示鼠标可穿过的区域"
-                        } else if self.prefs.host {
-                            "连接后可为每条边指定目标电脑"
+                            lang.text(
+                                "绿色粗线表示鼠标可穿过的区域",
+                                "Move across a highlighted edge to switch screens",
+                            )
                         } else {
-                            "电脑方位由主控机设置"
+                            lang.text(
+                                "连接后可为每条边指定目标电脑",
+                                "Connect to choose where each screen edge leads",
+                            )
                         },
                     );
                 });
@@ -429,11 +571,11 @@ impl App {
                     if self.prefs.host {
                         (
                             1,
-                            "等待加入",
+                            lang.text("等待加入", "Waiting"),
                             self.prefs.options.default_side.adjacent((0, 0)),
                         )
                     } else {
-                        (1, "主控机", (-1, 0))
+                        (1, lang.text("主控机", "Host"), (-1, 0))
                     },
                 ]
             } else {
@@ -453,12 +595,13 @@ impl App {
             let cols = (right - left + 1) as f32;
             let rows = (bottom - top + 1) as f32;
             let width = ui.available_width();
-            let pitch = vec2((width / cols).clamp(162., 230.), 94.);
+            let pitch = vec2((width / cols).clamp(122., 230.), 94.);
+            let mut selected = None;
             ScrollArea::both()
                 .id_salt("displays")
-                .max_height(290.)
+                .max_height(if editing { 290. } else { 188. })
                 .show(ui, |ui| {
-                    let size = vec2(width.max(cols * pitch.x), (rows * pitch.y).max(112.));
+                    let size = vec2(width.max(cols * pitch.x), (rows * pitch.y).max(106.));
                     let (r, _) = ui.allocate_exact_size(size, Sense::hover());
                     let center = |(x, y): Cell| {
                         r.center()
@@ -478,7 +621,7 @@ impl App {
                             }) {
                                 p.line_segment(
                                     [center(cell), center(next)],
-                                    Stroke::new(2.0f32, LINE),
+                                    Stroke::new(1.5f32, CONNECTION),
                                 );
                             }
                         }
@@ -486,14 +629,14 @@ impl App {
                     for &(id, name, cell) in &devices {
                         let active = id == view.active;
                         let at = center(cell);
-                        let rect = Rect::from_center_size(at, vec2(142., 68.));
-                        let color = if active {
-                            TEAL
+                        let rect = Rect::from_center_size(at, vec2((pitch.x - 18.).min(142.), 68.));
+                        let (color, fill) = if active {
+                            (FOCUS, HIGHLIGHT)
                         } else {
-                            Color32::from_rgb(140, 162, 174)
+                            (DISPLAY_BORDER, PANEL)
                         };
-                        p.rect_filled(rect, 8, if active { PALE } else { BG });
-                        p.rect_stroke(rect, 8, Stroke::new(2.0f32, color), StrokeKind::Inside);
+                        p.rect_filled(rect, 4, fill);
+                        p.rect_stroke(rect, 4, Stroke::new(1.5f32, color), StrokeKind::Inside);
                         let foot = rect.center_bottom() + vec2(0., 6.);
                         p.line_segment([rect.center_bottom(), foot], Stroke::new(3.0f32, color));
                         p.line_segment(
@@ -501,30 +644,31 @@ impl App {
                             Stroke::new(3.0f32, color),
                         );
                         let subtitle = if id == LOCAL {
-                            "本机"
+                            lang.text("本机", "Local")
                         } else if demo {
-                            "尚未连接"
+                            lang.text("尚未连接", "Offline")
                         } else if self.prefs.host {
-                            "接收机"
+                            lang.text("接收机", "Receiver")
                         } else {
-                            "主控机"
+                            lang.text("主控机", "Host")
                         };
-                        p.text(
-                            at - vec2(0., 11.),
-                            Align2::CENTER_CENTER,
-                            short_label(name, 8),
-                            FontId::proportional(14.),
-                            INK,
+                        let label = WidgetText::from(text(name, 14., INK)).into_galley(
+                            ui,
+                            Some(TextWrapMode::Truncate),
+                            rect.width() - 16.,
+                            TextStyle::Body,
                         );
+                        let origin = at - vec2(0., 11.) - label.size() / 2.;
+                        p.galley(origin, label, INK);
                         p.text(
                             at + vec2(0., 12.),
                             Align2::CENTER_CENTER,
                             subtitle,
                             FontId::proportional(12.),
-                            if active { TEAL } else { MUTED },
+                            if active { ACCENT } else { MUTED },
                         );
                         if active {
-                            cursor(p, at + vec2(38., 5.), 0.76, TEAL);
+                            cursor(p, at + vec2(rect.width() * 0.32, 5.), 0.76, ACCENT);
                         }
                         if editable && self.prefs.options.edge {
                             for dir in Direction::ALL {
@@ -538,50 +682,73 @@ impl App {
                             && ui
                                 .interact(rect, ui.id().with(("display", id)), Sense::click())
                                 .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(format!("设置「{name}」的方位"))
+                                .on_hover_text(match lang {
+                                    Locale::Zh => format!("设置「{name}」的方位"),
+                                    Locale::En => format!("Position {name}"),
+                                })
                                 .clicked()
                         {
-                            let peer = view.peers.iter().find(|p| p.id == id).unwrap();
-                            self.prefs.moving.clone_from(&peer.identity);
+                            selected = Some(id);
                         }
                     }
                 });
-            if editable {
+            if let Some(peer) = view.peers.iter().find(|p| Some(p.id) == selected) {
+                self.prefs.moving.clone_from(&peer.identity);
+                self.navigate(Page::Screens);
+            }
+            if editing && editable {
                 self.placement_controls(ui, view);
             }
-            if self.prefs.host {
+            if editing {
                 self.edge_controls(ui, view);
             }
             if let Some(name) = &view.unreachable {
                 ui.colored_label(
                     RED,
-                    format!("鼠标无法从本机移到「{name}」。请检查穿屏边缘或调整屏幕排列。"),
+                    match lang {
+                        Locale::Zh => {
+                            format!("鼠标无法从本机移到「{name}」。请检查穿屏边缘或调整屏幕排列。")
+                        }
+                        Locale::En => {
+                            format!("Can’t reach {name}. Check the screen edges or layout.")
+                        }
+                    },
                 );
             }
         });
     }
 
     fn edge_controls(&mut self, ui: &mut Ui, view: &View) {
-        for peer in view.peers.iter().filter(|p| p.id != LOCAL) {
-            if self.prefs.device_names.get(&peer.identity) != Some(&peer.name) {
-                self.prefs
-                    .device_names
-                    .insert(peer.identity.clone(), peer.name.clone());
-            }
-        }
-        ui.separator();
+        let lang = self.locale;
         ui.horizontal_wrapped(|ui| {
-            title(ui, "穿屏边缘");
-            ui.label("新电脑默认在本机");
-            if side_picker(ui, "new_side", &mut self.prefs.options.default_side) {
+            ui.label(lang.text("新电脑默认在本机", "New screen position"));
+            if side_picker(lang, ui, "new_side", &mut self.prefs.options.default_side) {
                 self.send(Command::Update(self.prefs.options));
             }
-            note(ui, "仅用于首次连接，已配对电脑沿用上次设置");
+            note(
+                ui,
+                lang.text(
+                    "仅用于首次连接，已配对电脑沿用上次设置",
+                    "Previously paired computers keep their positions",
+                ),
+            );
+            if !self.prefs.device_names.is_empty() {
+                let label = if self.show_edges {
+                    lang.text("收起穿屏边缘", "Hide screen edges")
+                } else if self.prefs.edges != EdgeRules::default() {
+                    lang.text("编辑穿屏边缘", "Edit custom edges")
+                } else {
+                    lang.text("自定义穿屏边缘", "Customize screen edges")
+                };
+                if inline_action(ui, label).clicked() {
+                    self.show_edges = !self.show_edges;
+                }
+            }
         });
-        if self.prefs.device_names.is_empty() {
+        if !self.show_edges || self.prefs.device_names.is_empty() {
             return;
         }
-        let mut names = vec![(String::new(), "本机".to_owned())];
+        let mut names = vec![(String::new(), lang.text("本机", "Local").to_owned())];
         for (index, (key, name)) in self.prefs.device_names.iter().enumerate() {
             let online = view.peers.iter().any(|p| p.identity == *key);
             let mut label = name.clone();
@@ -596,7 +763,7 @@ impl App {
                 label = format!("{} · {label}", index + 1);
             }
             if !online {
-                label = format!("离线 · {label}");
+                label = format!("{} · {label}", lang.text("离线", "Offline"));
             }
             names.push((key.clone(), label));
         }
@@ -604,24 +771,29 @@ impl App {
             names
                 .iter()
                 .find(|(k, _)| k == key)
-                .map_or("未知电脑", |(_, n)| n.as_str())
+                .map_or(lang.text("未知电脑", "Unknown"), |(_, n)| n.as_str())
         };
         let previous = self.prefs.edges.clone();
         let rules = &mut self.prefs.edges;
         let source = &mut self.prefs.edge_source;
         ui.horizontal_wrapped(|ui| {
-            ui.label("从");
-            ComboBox::from_id_salt("edge_source")
-                .width(145.)
-                .selected_text(short_label(label(source), 10))
-                .show_ui(ui, |ui| {
-                    for (key, name) in &names {
-                        ui.selectable_value(source, key.clone(), name);
-                    }
-                });
-            ui.label("移出");
-            note(ui, "指定目标和进入边后可原路返回，优先于屏幕排列");
-            if ui.small_button("全部按排列").clicked() {
+            ui.label(lang.text("从", "Exit from"));
+            device_combo(ui, "edge_source", label(source), 145.).show_ui(ui, |ui| {
+                for (key, name) in &names {
+                    ui.selectable_value(source, key.clone(), name);
+                }
+            });
+            if lang == Locale::Zh {
+                ui.label("移出");
+            }
+            note(
+                ui,
+                lang.text(
+                    "指定目标和进入边后可原路返回，优先于屏幕排列",
+                    "Custom routes work both ways and override the layout",
+                ),
+            );
+            if inline_action(ui, lang.text("全部按排列", "Reset all routes")).clicked() {
                 *rules = EdgeRules::default();
             }
         });
@@ -650,26 +822,30 @@ impl App {
                 let title = if let Some(target) = &paired {
                     label(&target.device).to_owned()
                 } else if disabled {
-                    "不切换".to_owned()
+                    lang.text("不切换", "Off").to_owned()
                 } else if let Some(target) = &automatic {
-                    format!("自动 · {}", label(&target.device))
+                    format!("{} · {}", lang.text("自动", "Auto"), label(&target.device))
                 } else {
-                    "按排列".to_owned()
+                    lang.text("按排列", "Layout").to_owned()
                 };
                 cols[i % 2].push_id(side as u8, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(side_name(side));
-                        ComboBox::from_id_salt("target_edge")
-                            .width(142.)
-                            .selected_text(short_label(&title, 8))
+                        field_label(ui, side_name(lang, side), 52.);
+                        device_combo(ui, "target_edge", &title, 152.)
                             .show_ui(ui, |ui| {
                                 if ui
-                                    .selectable_label(!disabled && paired.is_none(), "按排列")
+                                    .selectable_label(
+                                        !disabled && paired.is_none(),
+                                        lang.text("按排列", "Layout"),
+                                    )
                                     .clicked()
                                 {
                                     rules.clear(&edge);
                                 }
-                                if ui.selectable_label(disabled, "不切换").clicked() {
+                                if ui
+                                    .selectable_label(disabled, lang.text("不切换", "Off"))
+                                    .clicked()
+                                {
                                     rules.disable(edge.clone());
                                 }
                                 for (key, name) in names.iter().filter(|(key, _)| key != source) {
@@ -689,11 +865,13 @@ impl App {
                             .response
                             .on_hover_text(title);
                         if let Some(mut target) = paired.or(automatic) {
-                            ui.label("从");
-                            if side_picker(ui, "incoming", &mut target.side) {
+                            ui.label(lang.text("从", "Enter"));
+                            if side_picker(lang, ui, "incoming", &mut target.side) {
                                 rules.pair(edge, target);
                             }
-                            ui.label("进入");
+                            if lang == Locale::Zh {
+                                ui.label("进入");
+                            }
                         }
                     })
                 });
@@ -705,27 +883,50 @@ impl App {
     }
 
     fn placement_controls(&mut self, ui: &mut Ui, view: &View) {
+        let lang = self.locale;
         let peers = &view.peers;
         ui.horizontal_wrapped(|ui| {
-            ui.label("将");
-            let moving = device_picker(ui, "moving", peers, &mut self.prefs.moving, LOCAL, 146.);
-            ui.label("放在");
-            let anchor =
-                device_picker(ui, "anchor", peers, &mut self.prefs.anchor, moving.id, 146.);
+            ui.label(lang.text("将", "Place"));
+            let moving = device_picker(
+                lang,
+                ui,
+                "moving",
+                peers,
+                &mut self.prefs.moving,
+                LOCAL,
+                146.,
+            );
+            ui.label(lang.text("放在", "relative to"));
+            let anchor = device_picker(
+                lang,
+                ui,
+                "anchor",
+                peers,
+                &mut self.prefs.anchor,
+                moving.id,
+                146.,
+            );
             let base = anchor.cell;
             for (dir, label) in [
-                (Direction::Left, "左侧"),
-                (Direction::Right, "右侧"),
-                (Direction::Up, "上方"),
-                (Direction::Down, "下方"),
+                (Direction::Left, lang.text("左侧", "Left")),
+                (Direction::Right, lang.text("右侧", "Right")),
+                (Direction::Up, lang.text("上方", "Above")),
+                (Direction::Down, lang.text("下方", "Below")),
             ] {
                 let occupied = peers.iter().find(|p| p.cell == dir.adjacent(base));
                 let current = occupied.is_some_and(|p| p.id == moving.id);
-                let button = Button::new(text(label, 14., if current { WHITE } else { INK }))
-                    .fill(if current { TEAL } else { BG });
+                let mut button = Button::new(text(label, 14., INK));
+                if current {
+                    button = button
+                        .fill(ui.visuals().selection.bg_fill)
+                        .stroke(Stroke::new(1.0f32, FOCUS));
+                }
                 let mut response = ui.add(button);
                 if let Some(other) = occupied.filter(|_| !current) {
-                    response = response.on_hover_text(format!("与「{}」交换位置", other.name));
+                    response = response.on_hover_text(match lang {
+                        Locale::Zh => format!("与「{}」交换位置", other.name),
+                        Locale::En => format!("Swap with {}", other.name),
+                    });
                 }
                 if !current && response.clicked() {
                     self.prefs.moving.clone_from(&moving.identity);
@@ -736,25 +937,137 @@ impl App {
         });
     }
 
+    fn manual_fields(&mut self, ui: &mut Ui, running: bool) {
+        let lang = self.locale;
+        if self.prefs.host {
+            ui.horizontal(|ui| {
+                field_label(ui, lang.text("本机地址", "Local IP"), 76.);
+                if self.addresses.len() > 1 {
+                    ComboBox::from_id_salt("ipv4")
+                        .width(165.)
+                        .selected_text(text(&self.prefs.ip, 15., ACCENT))
+                        .show_ui(ui, |ui| {
+                            for addr in &self.addresses {
+                                ui.selectable_value(&mut self.prefs.ip, addr.clone(), addr);
+                            }
+                        });
+                    note(ui, lang.text("选择同网段地址", "Same subnet"));
+                } else {
+                    let address = if self.prefs.ip.is_empty() {
+                        lang.text("请查看本机 IPv4", "Check your local IPv4 address")
+                    } else {
+                        &self.prefs.ip
+                    };
+                    ui.label(text(address, 15., ACCENT).monospace());
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                field_label(ui, lang.text("主控地址", "Host IP"), 76.);
+                if running {
+                    ui.label(text(&self.prefs.addr, 15., ACCENT).monospace());
+                } else {
+                    ui.add(
+                        TextEdit::singleline(&mut self.prefs.addr)
+                            .margin(Margin::symmetric(8, 6))
+                            .hint_text("192.168.1.10")
+                            .desired_width(f32::INFINITY),
+                    );
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            field_label(ui, lang.text("配对密钥", "Pairing key"), 76.);
+            let button_width = 64.;
+            let buttons = if self.prefs.host { 2. } else { 1. };
+            let margin = Margin::symmetric(8, 6);
+            let w = ui.available_width()
+                - margin.sum().x
+                - buttons * (button_width + ui.spacing().item_spacing.x);
+            let edit = TextEdit::singleline(if self.prefs.host {
+                &mut self.key.value
+            } else {
+                &mut self.code.value
+            })
+            .margin(margin)
+            .password(!self.show_key)
+            .desired_width(w)
+            .hint_text(lang.text("粘贴主控机密钥", "Paste the host’s key"));
+            ui.add_enabled(!self.prefs.host && !running, edit);
+            let mut key_button = |label| {
+                ui.add_sized([button_width, 30.], Button::new(text(label, 14., ACCENT)))
+                    .clicked()
+            };
+            if key_button(if self.show_key {
+                lang.text("隐藏", "Hide")
+            } else {
+                lang.text("显示", "Show")
+            }) {
+                self.show_key = !self.show_key;
+            }
+            if self.prefs.host
+                && key_button(if self.copied.is_some_and(|t| t.elapsed().as_secs() < 2) {
+                    lang.text("已复制", "Copied")
+                } else {
+                    lang.text("复制", "Copy")
+                })
+            {
+                ui.ctx().copy_text(self.key.value.clone());
+                self.copied = Some(Instant::now());
+            }
+        });
+        if self.prefs.host && self.show_key {
+            ui.monospace(format!(
+                "{}\n{}",
+                &self.key.value[..32],
+                &self.key.value[32..]
+            ));
+        }
+        note(
+            ui,
+            if self.prefs.host {
+                lang.text(
+                    "密钥会保留，仅分享给可信设备。",
+                    "Share this key only with trusted devices.",
+                )
+            } else {
+                lang.text(
+                    "连接即允许主控机操作本机。",
+                    "Connecting lets the host control this computer.",
+                )
+            },
+        );
+        self.credential_error(ui);
+    }
+
     fn connection(&mut self, ui: &mut Ui, running: bool, view: &View) {
-        card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            title(ui, "设备连接");
-            ui.add_enabled_ui(!running, |ui| {
+        let lang = self.locale;
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                title(ui, lang.text("设备连接", "Connection"));
+                if running {
+                    note(
+                        ui,
+                        if self.prefs.host {
+                            lang.text("主控机", "Host")
+                        } else {
+                            lang.text("接收机", "Receiver")
+                        },
+                    );
+                }
+            });
+            if !running {
                 ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 9.) / 2.;
-                    for (host, label) in [(true, "共享本机键鼠"), (false, "加入主控机")]
-                    {
+                    let w = ui.available_width() / 2.;
+                    ui.spacing_mut().item_spacing.x = 0.;
+                    for (host, label) in [
+                        (true, lang.text("共享本机键鼠", "Share controls")),
+                        (false, lang.text("加入主控机", "Join a host")),
+                    ] {
                         let selected = self.prefs.host == host;
-                        if ui
-                            .add_sized(
-                                [w, 34.],
-                                Button::new(text(label, 14., if selected { TEAL } else { MUTED }))
-                                    .fill(if selected { PALE } else { BG })
-                                    .corner_radius(7),
-                            )
-                            .clicked()
-                        {
+                        if tab(ui, w, label, selected) {
+                            self.discovery = None;
+                            self.manual = false;
                             self.prefs.host = host;
                             self.show_key = false;
                             self.copied = None;
@@ -762,196 +1075,190 @@ impl App {
                             {
                                 self.access = None;
                             }
-                            self.error.clear();
+                            self.error = Message::Empty;
                             self.session = None;
                         }
                     }
                 });
-                ui.horizontal(|ui| {
-                    ui.label("本机名称");
+                ui.add_space(3.);
+            }
+            ui.horizontal(|ui| {
+                field_label(ui, lang.text("本机名称", "Name"), 76.);
+                if running {
+                    ui.add(Label::new(&self.prefs.name).truncate())
+                        .on_hover_text(&self.prefs.name);
+                } else {
                     ui.add(
                         TextEdit::singleline(&mut self.prefs.name)
+                            .margin(Margin::symmetric(8, 6))
                             .char_limit(24)
                             .desired_width(f32::INFINITY),
                     );
-                });
-            });
-            if self.prefs.host {
-                ui.horizontal(|ui| {
-                    ui.label("本机地址");
-                    if self.addresses.len() > 1 {
-                        ComboBox::from_id_salt("ipv4")
-                            .width(165.)
-                            .selected_text(text(&self.prefs.ip, 15., TEAL))
-                            .show_ui(ui, |ui| {
-                                for addr in &self.addresses {
-                                    ui.selectable_value(&mut self.prefs.ip, addr.clone(), addr);
-                                }
-                            });
-                        note(ui, "选择同网段地址");
-                    } else {
-                        ui.label(text(&self.prefs.ip, 16., TEAL).strong());
-                    }
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    ui.label("主控地址");
-                    ui.add_enabled(
-                        !running,
-                        TextEdit::singleline(&mut self.prefs.addr)
-                            .hint_text("192.168.1.10")
-                            .desired_width(f32::INFINITY),
-                    );
-                });
-            }
-            ui.horizontal(|ui| {
-                ui.label("配对密钥");
-                let w = ui.available_width() - if self.prefs.host { 135. } else { 66. };
-                let edit = TextEdit::singleline(if self.prefs.host {
-                    &mut self.key.value
-                } else {
-                    &mut self.code.value
-                })
-                .password(!self.show_key)
-                .desired_width(w)
-                .hint_text("粘贴主控机密钥");
-                ui.add_enabled(!self.prefs.host && !running, edit);
-                if ui
-                    .small_button(if self.show_key { "隐藏" } else { "显示" })
-                    .clicked()
-                {
-                    self.show_key = !self.show_key;
-                }
-                if self.prefs.host
-                    && ui
-                        .small_button(if self.copied.is_some_and(|t| t.elapsed().as_secs() < 2) {
-                            "已复制"
-                        } else {
-                            "复制"
-                        })
-                        .clicked()
-                {
-                    ui.ctx().copy_text(self.key.value.clone());
-                    self.copied = Some(Instant::now());
                 }
             });
-            if self.prefs.host {
-                if self.show_key {
-                    ui.monospace(format!(
-                        "{}\n{}",
-                        &self.key.value[..32],
-                        &self.key.value[32..]
-                    ));
-                }
-                ui.horizontal_wrapped(|ui| {
-                    note(ui, "密钥会保留，仅分享给可信设备。");
-                    if !running
-                        && ui
-                            .small_button("更换密钥")
-                            .on_hover_text("立即生成新密钥，所有接收机需重新配对")
-                            .clicked()
-                    {
-                        self.key.value = hex::encode(rand::random::<crate::wire::Key>());
-                        self.key.save();
-                        self.copied = None;
-                        self.show_key = false;
-                    }
-                });
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    note(ui, "连接即允许主控机操作本机。");
-                    if !running
-                        && !self.code.value.is_empty()
-                        && ui.small_button("忘记密钥").clicked()
-                    {
-                        self.code.value.clear();
-                        self.code.save();
-                        self.show_key = false;
-                    }
+            if !self.prefs.host && !running && !self.manual {
+                self.nearby(ui);
+            } else if self.prefs.host {
+                self.sharing_status(ui, view, running);
+            } else if running {
+                ui.horizontal(|ui| {
+                    field_label(ui, lang.text("主控地址", "Host IP"), 76.);
+                    ui.label(text(&self.prefs.addr, 15., ACCENT).monospace());
                 });
             }
-            if let Some(error) = if self.prefs.host {
-                self.key.error
-            } else {
-                self.code.error
-            } {
-                ui.colored_label(RED, error);
+            if self.manual && (!running || self.prefs.host) {
+                self.manual_fields(ui, running);
             }
             if running {
-                if action(
-                    ui,
-                    if self.prefs.host {
-                        "停止共享"
-                    } else {
-                        "断开连接"
-                    },
-                    INK,
-                ) {
+                let label = if self.prefs.host {
+                    lang.text("停止共享", "Stop sharing")
+                } else {
+                    lang.text("断开连接", "Disconnect")
+                };
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 40.],
+                        Button::new(text(label, 15., INK)),
+                    )
+                    .clicked()
+                {
                     self.session = None;
                     self.save_settings();
                     self.show_key = false;
-                    self.error.clear();
+                    self.error = Message::Empty;
                 }
-            } else if action(
-                ui,
-                if self.prefs.host {
-                    "开始共享"
-                } else {
-                    "连接主控机"
-                },
-                TEAL,
-            ) {
-                self.error = self.start().err().unwrap_or_default();
+            } else if (self.prefs.host || self.manual)
+                && primary_action(
+                    ui,
+                    if self.prefs.host {
+                        lang.text("开始共享", "Start sharing")
+                    } else {
+                        lang.text("连接主控机", "Connect to host")
+                    },
+                )
+            {
+                self.launch(Method::Manual);
+            }
+            if self.prefs.host || !running {
+                let label = match (self.manual, self.prefs.host) {
+                    (true, true) => lang.text("收起手动配对", "Hide manual pairing"),
+                    (true, false) => lang.text("返回附近设备", "Back to nearby hosts"),
+                    (false, true) => lang.text("手动配对", "Manual pairing"),
+                    (false, false) => lang.text("手动连接", "Connect manually"),
+                };
+                ui.horizontal(|ui| {
+                    if inline_action(ui, label).clicked() {
+                        self.manual = !self.manual;
+                        self.show_key = false;
+                        self.error = Message::Empty;
+                    }
+                    if inline_action(ui, Page::Devices.label(lang)).clicked() {
+                        self.navigate(Page::Devices);
+                    }
+                });
             }
             if !self.error.is_empty() {
-                ui.colored_label(RED, &self.error);
+                ui.colored_label(RED, self.error.render(lang));
             } else if !running && self.session.is_some() {
-                ui.colored_label(RED, &view.status);
+                ui.colored_label(RED, view.status.render(lang));
             }
             #[cfg(target_os = "macos")]
-            if !running {
-                self.permissions(ui);
+            if !running
+                && matches!(
+                    view.status,
+                    Message::MacAccess
+                        | Message::MacControl
+                        | Message::MacMonitor
+                        | Message::MacListener
+                )
+                && inline_action(ui, lang.text("检查权限", "Check permissions")).clicked()
+            {
+                self.navigate(Page::General);
+                self.access = Some(crate::platform::access_report(self.prefs.host));
             }
         });
     }
 
     #[cfg(target_os = "macos")]
     fn permissions(&mut self, ui: &mut Ui) {
+        let lang = self.locale;
         use crate::platform;
-        let mut refresh = ui.button("检查权限").clicked();
+        let mut refresh = inline_action(ui, lang.text("检查权限", "Check permissions")).clicked();
         if let Some(report) = &self.access {
-            let status = |allowed| if allowed { "通过" } else { "未通过" };
+            let status = |allowed| {
+                if allowed {
+                    lang.text("通过", "Allowed")
+                } else {
+                    lang.text("未通过", "Denied")
+                }
+            };
             note(
                 ui,
                 format!(
-                    "键鼠控制 {}  ·  辅助功能 {}",
+                    "{} {}  ·  {} {}",
+                    lang.text("键鼠控制", "Input control"),
                     status(report.post),
+                    lang.text("辅助功能", "Accessibility"),
                     status(report.accessibility)
                 ),
             );
             if let Some(listen) = report.listen {
                 note(
                     ui,
-                    format!("输入监控 {}  ·  主控以实际监听结果为准", status(listen)),
+                    format!(
+                        "{} {}  ·  {}",
+                        lang.text("输入监控", "Input Monitoring"),
+                        status(listen),
+                        lang.text(
+                            "主控以实际监听结果为准",
+                            "Actual access is checked when sharing starts"
+                        )
+                    ),
                 );
             } else if report.post {
-                ui.colored_label(TEAL, "接收端所需权限已通过，可以连接主控机。");
+                ui.colored_label(
+                    SUCCESS,
+                    lang.text(
+                        "接收端所需权限已通过，可以连接主控机。",
+                        "Permissions granted. You can connect to the host.",
+                    ),
+                );
             } else if report.accessibility {
-                note(ui, "辅助功能已开启，但 macOS 尚未允许本程序发送键鼠事件。");
+                note(
+                    ui,
+                    lang.text(
+                        "辅助功能已开启，但 macOS 尚未允许本程序发送键鼠事件。",
+                        "Accessibility is on, but macOS still blocks keyboard and mouse control.",
+                    ),
+                );
             }
-            ui.add(Label::new(format!("正在运行\n{}", report.executable.display())).wrap());
+            ui.add(
+                Label::new(format!(
+                    "{}\n{}",
+                    lang.text("正在运行", "Running app"),
+                    report.executable.display()
+                ))
+                .wrap(),
+            );
             if !report.post && report.executable.ends_with("Contents/MacOS/MouseAnywhere") {
                 note(
                     ui,
-                    "若开关已开启仍失败，请退出应用，移除旧授权，重新添加上述路径对应的 .app。",
+                    lang.text("若开关已开启仍失败，请退出应用，移除旧授权，重新添加上述路径对应的 .app。", "If access is on but still fails, quit the app, remove the old entry and add the .app shown above."),
                 );
             } else if !report.post {
                 note(
                     ui,
-                    "当前直接运行了可执行文件。建议从访达打开已授权的 MouseAnywhere.app。",
+                    lang.text("当前直接运行了可执行文件。建议从访达打开已授权的 MouseAnywhere.app。", "You’re running the executable directly. Open the authorized MouseAnywhere.app in Finder."),
                 );
             }
-            if !report.post && ui.button("向系统申请键鼠控制权限").clicked() {
+            if !report.post
+                && ui
+                    .button(lang.text(
+                        "向系统申请键鼠控制权限",
+                        "Request keyboard and mouse control",
+                    ))
+                    .clicked()
+            {
                 platform::request_post_access();
                 refresh = true;
             }
@@ -964,95 +1271,242 @@ impl App {
         }
     }
 
-    fn options(&mut self, ui: &mut Ui, view: &View) {
-        card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            title(ui, "流转设置");
-            let mut changed = false;
-            if self.prefs.host {
-                changed |= toggle(
-                    ui,
-                    &mut self.prefs.options.edge,
-                    "屏幕边缘切换",
-                    "左右边缘从上往下计，上下边缘从左往右计",
-                );
-                if self.prefs.options.edge {
-                    ui.horizontal(|ui| {
-                        let range = &mut self.prefs.options.edge_range;
-                        ui.label("统一触发范围");
-                        changed |= ui
-                            .add(
-                                DragValue::new(&mut range.start)
-                                    .range(0..=range.end - 1)
-                                    .suffix("%"),
-                            )
-                            .changed();
-                        ui.label("至");
-                        changed |= ui
-                            .add(
-                                DragValue::new(&mut range.end)
-                                    .range(range.start + 1..=100)
-                                    .suffix("%"),
-                            )
-                            .changed();
-                        if ui.small_button("整条边").clicked() {
-                            *range = EdgeRange::FULL;
-                            changed = true;
-                        }
-                    });
-                }
-                changed |= toggle(
-                    ui,
-                    &mut self.prefs.options.hotkeys,
-                    "快捷键切换",
-                    "F8 向左   /   F9 向右   /   F10 回到本机",
-                );
-                changed |= toggle(
-                    ui,
-                    &mut self.prefs.options.adapt_shortcuts,
-                    "跨系统快捷键适配",
-                    "Windows Ctrl 对应 Mac Command，Win 对应 Control",
-                );
-            }
-            changed |= toggle(
-                ui,
-                &mut self.prefs.options.clipboard,
-                "同步文本剪贴板",
-                "双端开启后同步新复制的文本，包含敏感信息",
-            );
-            changed |= toggle(
-                ui,
-                &mut self.prefs.options.file_clipboard,
-                "同步文件剪贴板",
-                "双端开启后自动传输复制的文件，仅限两台电脑",
-            );
-            if !view.file_status.is_empty() {
-                ui.label(text(&view.file_status, 13., TEAL));
-            }
-            if changed {
-                self.send(Command::Update(self.prefs.options));
-            }
-            if view.clipboard_error {
-                ui.colored_label(RED, "剪贴板不可用，请关闭后重新开启");
-            }
-            if self.prefs.host && view.active != LOCAL && ui.button("立即回到本机  F10").clicked()
-            {
-                self.send(Command::Home);
+    fn credential_error(&self, ui: &mut Ui) {
+        if let Some(error) = if self.prefs.host {
+            &self.key.error
+        } else {
+            &self.code.error
+        } {
+            ui.colored_label(RED, error.render(self.locale));
+        }
+    }
+
+    fn general(&mut self, ui: &mut Ui, running: bool) {
+        let lang = self.locale;
+        ui.horizontal(|ui| {
+            ui.label(lang.text("界面语言 / Language", "Language / 界面语言"));
+            let previous = self.prefs.language;
+            ComboBox::from_id_salt("language")
+                .width(144.)
+                .selected_text(previous.label(lang))
+                .show_ui(ui, |ui| {
+                    for choice in [Language::System, Language::Chinese, Language::English] {
+                        ui.selectable_value(&mut self.prefs.language, choice, choice.label(lang));
+                    }
+                })
+                .response
+                .on_hover_text("界面语言 / Language");
+
+            if self.prefs.language != previous {
+                self.locale = self.prefs.language.resolve();
+                self.save_settings();
+                ui.ctx().request_repaint();
             }
         });
+        divider(ui);
+        title(ui, lang.text("手动配对密钥", "Manual pairing key"));
+        if running {
+            note(
+                ui,
+                if self.prefs.host {
+                    lang.text(
+                        "停止共享后可更换密钥。",
+                        "Stop sharing to change the pairing key.",
+                    )
+                } else {
+                    lang.text(
+                        "断开连接后可忘记密钥。",
+                        "Disconnect to forget the pairing key.",
+                    )
+                },
+            );
+        } else if self.prefs.host {
+            note(
+                ui,
+                lang.text(
+                    "更换后，使用此密钥的接收机需要重新输入。验证码配对的设备不受影响。",
+                    "Only devices using this manual key will need the new one.",
+                ),
+            );
+            if inline_action(ui, lang.text("更换密钥", "New key")).clicked() {
+                self.key.value = hex::encode(rand::random::<crate::wire::Key>());
+                self.key.save();
+                self.copied = None;
+            }
+        } else if self.code.value.is_empty() {
+            note(
+                ui,
+                lang.text("尚未填写配对密钥。", "No pairing key entered."),
+            );
+        } else {
+            note(
+                ui,
+                lang.text(
+                    "忘记后，下次连接需要重新输入密钥。",
+                    "You’ll need to enter the key again next time.",
+                ),
+            );
+            if inline_action(ui, lang.text("忘记密钥", "Forget key")).clicked() {
+                self.code.value.clear();
+                self.code.save();
+            }
+        }
+        self.credential_error(ui);
+        #[cfg(target_os = "macos")]
+        if !running {
+            divider(ui);
+            title(ui, lang.text("macOS 权限", "macOS permissions"));
+            self.permissions(ui);
+        }
+    }
+
+    fn switching(&mut self, ui: &mut Ui) {
+        let lang = self.locale;
+        let mut changed = false;
+        changed |= toggle(
+            ui,
+            &mut self.prefs.options.edge,
+            lang.text("屏幕边缘切换", "Switch at screen edges"),
+            lang.text(
+                "左右边缘从上往下计，上下边缘从左往右计",
+                "Measure from the top or left of each edge",
+            ),
+        );
+        if self.prefs.options.edge {
+            ui.horizontal(|ui| {
+                let range = &mut self.prefs.options.edge_range;
+                ui.label(lang.text("统一触发范围", "Active range"));
+                changed |= ui
+                    .add(
+                        DragValue::new(&mut range.start)
+                            .range(0..=range.end - 1)
+                            .suffix("%"),
+                    )
+                    .changed();
+                ui.label(lang.text("至", "to"));
+                changed |= ui
+                    .add(
+                        DragValue::new(&mut range.end)
+                            .range(range.start + 1..=100)
+                            .suffix("%"),
+                    )
+                    .changed();
+                if inline_action(ui, lang.text("整条边", "Full edge")).clicked() {
+                    *range = EdgeRange::FULL;
+                    changed = true;
+                }
+            });
+        }
+        changed |= toggle(
+            ui,
+            &mut self.prefs.options.hotkeys,
+            lang.text("快捷键切换", "Keyboard shortcuts"),
+            lang.text(
+                "F8 向左   /   F9 向右   /   F10 回到本机",
+                "F8 left   /   F9 right   /   F10 back to this computer",
+            ),
+        );
+        changed |= toggle(
+            ui,
+            &mut self.prefs.options.adapt_shortcuts,
+            lang.text("跨系统快捷键适配", "Map Windows shortcuts to Mac"),
+            lang.text(
+                "Windows Ctrl 对应 Mac Command，Win 对应 Control",
+                "Ctrl acts as Command, Win acts as Control",
+            ),
+        );
+        if changed {
+            self.send(Command::Update(self.prefs.options));
+        }
+    }
+
+    fn clipboard(&mut self, ui: &mut Ui, view: &View) {
+        let lang = self.locale;
+        let mut changed = toggle(
+            ui,
+            &mut self.prefs.options.clipboard,
+            lang.text("同步文本剪贴板", "Sync clipboard text"),
+            lang.text(
+                "双端开启后同步新复制的文本，包含敏感信息",
+                "Enable on both to share text, even sensitive data",
+            ),
+        );
+        changed |= toggle(
+            ui,
+            &mut self.prefs.options.file_clipboard,
+            lang.text("同步文件剪贴板", "Sync clipboard files"),
+            lang.text(
+                "双端开启后自动传输复制的文件，仅限两台电脑",
+                "Copy files between two devices. Enable on both.",
+            ),
+        );
+        if changed {
+            self.send(Command::Update(self.prefs.options));
+        }
+        self.clipboard_status(ui, view);
+    }
+
+    fn clipboard_status(&self, ui: &mut Ui, view: &View) {
+        let lang = self.locale;
+        if !view.file_status.is_empty() {
+            ui.label(text(view.file_status.render(lang), 13., ACCENT));
+        }
+        if view.clipboard_error {
+            ui.colored_label(
+                RED,
+                lang.text(
+                    "剪贴板不可用，请关闭后重新开启",
+                    "Clipboard unavailable. Turn sync off and back on.",
+                ),
+            );
+        }
+    }
+
+    fn home(&mut self, ui: &mut Ui, view: &View, running: bool) {
+        let columns = ui.scope(|ui| {
+            let gap = ui.spacing().item_spacing.x;
+            ui.spacing_mut().item_spacing.x = 48.;
+            ui.columns(2, |cols| {
+                for col in &mut *cols {
+                    col.spacing_mut().item_spacing.x = gap;
+                }
+                self.connection(&mut cols[0], running, view);
+                let right = &mut cols[1];
+                self.layout(right, view, running);
+                divider(right);
+                if view.peers.iter().any(|p| p.id != LOCAL) {
+                    self.files(right, view);
+                } else {
+                    let lang = self.locale;
+                    title(right, lang.text("连接另一台电脑", "Connect another computer"));
+                    note(right, if self.manual {
+                        lang.text("仅与可信设备私下分享主控机的 IPv4 地址和完整配对密钥。", "Share the host’s IPv4 address and full manual key privately with trusted devices only.")
+                    } else if self.prefs.host && !self.prefs.discoverable {
+                        lang.text("在「设备管理」中开启局域网发现，或使用手动配对。", "Enable discovery in Devices, or use manual pairing.")
+                    } else if self.prefs.host {
+                        lang.text("在另一台电脑选择「加入主控机」，在这台电脑旁点击「加入」。核对两边的六位验证码，再确认配对。", "Choose “Join a host” on the other computer and select this Mac or PC. Compare the six digits before approving on both screens.")
+                    } else {
+                        lang.text("在主控机上点击「开始共享」，然后从左侧列表选择主控机。连接后，主控机可以操作本机。", "Click “Start sharing” on the host, then choose it on the left. Connecting lets the host control this computer.")
+                    });
+                }
+                self.clipboard_status(right, view);
+            });
+        }).response.rect;
+        ui.painter().vline(
+            columns.center().x,
+            columns.y_range(),
+            Stroke::new(1.0f32, LINE),
+        );
     }
 
     fn files(&mut self, ui: &mut Ui, view: &View) {
+        let lang = self.locale;
         let peers: Vec<_> = view.peers.iter().filter(|p| p.id != LOCAL).collect();
-        card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+        ui.vertical(|ui| {
             ui.horizontal(|ui| {
-                title(ui, "文件传输");
-                if peers.is_empty() {
-                    note(ui, "连接后即可发送文件");
-                    return;
-                }
+                title(ui, lang.text("文件传输", "File transfer"));
                 let current = device_picker(
+                    lang,
                     ui,
                     "target",
                     &view.peers,
@@ -1061,7 +1515,10 @@ impl App {
                     120.,
                 );
                 if ui
-                    .add_enabled(!current.progress.busy, Button::new("选择文件"))
+                    .add_enabled(
+                        !current.progress.busy,
+                        Button::new(lang.text("选择文件", "Choose file")),
+                    )
                     .clicked()
                 {
                     if let Some(path) = rfd::FileDialog::new().pick_file() {
@@ -1075,25 +1532,38 @@ impl App {
             } in peers
             {
                 if let Some((file, size)) = &progress.offer {
-                    ui.label(format!("{name} 发来 {file}（{}）", readable_size(*size)));
+                    ui.label(match lang {
+                        Locale::Zh => format!("{name} 发来 {file}（{}）", readable_size(*size)),
+                        Locale::En => format!("{name} sent {file} ({})", readable_size(*size)),
+                    });
                     ui.horizontal(|ui| {
-                        if ui.button("另存为…").clicked() {
+                        if ui.button(lang.text("另存为…", "Save as…")).clicked() {
                             if let Some(dest) =
                                 rfd::FileDialog::new().set_file_name(file).save_file()
                             {
                                 self.send(Command::Answer(*id, Some(dest)));
                             }
                         }
-                        if ui.button("拒绝").clicked() {
+                        if ui.button(lang.text("拒绝", "Decline")).clicked() {
                             self.send(Command::Answer(*id, None));
                         }
                     });
                 }
                 if !progress.status.is_empty() {
-                    note(ui, format!("{name} · {}", progress.status));
+                    note(ui, format!("{name} · {}", progress.status.render(lang)));
                 }
                 if let Some(ratio) = progress.ratio {
-                    ui.add(ProgressBar::new(ratio).fill(TEAL).show_percentage());
+                    ui.horizontal(|ui| {
+                        ui.visuals_mut().extreme_bg_color = INK;
+                        ui.add(
+                            ProgressBar::new(ratio)
+                                .desired_width(ui.available_width() - 52.)
+                                .desired_height(9.)
+                                .fill(PROGRESS)
+                                .corner_radius(4),
+                        );
+                        ui.label(text(format!("{}%", (ratio * 100.) as u32), 14., INK).monospace());
+                    });
                 }
             }
         });
@@ -1102,29 +1572,86 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if self.prefs.language == Language::System
+            && ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, Event::WindowFocused(true)))
+            })
+        {
+            self.locale = Language::System.resolve();
+        }
         let running = self.session.as_ref().is_some_and(Session::running);
         let view = self.session.as_ref().map(Session::view).unwrap_or_default();
+        self.update_discovery(running, &view);
+        if self.prefs.host {
+            for peer in view.peers.iter().filter(|p| p.id != LOCAL) {
+                if self.prefs.device_names.get(&peer.identity) != Some(&peer.name) {
+                    self.prefs
+                        .device_names
+                        .insert(peer.identity.clone(), peer.name.clone());
+                }
+            }
+        }
+        if self.page != Page::Home
+            && self.hub.prompt().is_none()
+            && !ctx.memory(|m| m.any_popup_open() || m.focused().is_some())
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.navigate(Page::Home);
+        }
         ctx.request_repaint_after(Duration::from_millis(if running { 100 } else { 500 }));
         CentralPanel::default()
-            .frame(Frame::new().fill(BG).inner_margin(24))
+            .frame(
+                Frame::new()
+                    .fill(PAGE)
+                    .inner_margin(Margin::symmetric(28, 18)),
+            )
             .show(ctx, |ui| {
                 self.header(ui, &view, running);
-                if let Some(error) = &self.save_error {
-                    ui.colored_label(RED, error);
+                if self.pair_storage_error {
+                    ui.colored_label(
+                        RED,
+                        self.locale.text(
+                            "设备密钥读写失败，请检查系统凭据。",
+                            "Couldn’t access device keys. Check your system credential store.",
+                        ),
+                    );
                 }
-                ui.add_space(5.);
+                if let Some(error) = &self.save_error {
+                    ui.colored_label(RED, error.render(self.locale));
+                }
+                divider(ui);
+                if self.page != Page::Home {
+                    let pages = Page::settings(self.prefs.host);
+                    ui.horizontal(|ui| {
+                        let width = ui.available_width() / pages.len() as f32;
+                        ui.spacing_mut().item_spacing.x = 0.;
+                        for &page in pages {
+                            if tab(ui, width, page.label(self.locale), page == self.page) {
+                                self.navigate(page);
+                            }
+                        }
+                    });
+                    ui.add_space(12.);
+                }
                 ScrollArea::vertical()
+                    .id_salt(self.page)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        self.layout(ui, &view, running);
-                        ui.add_space(4.);
-                        ui.columns(2, |cols| {
-                            self.connection(&mut cols[0], running, &view);
-                            self.options(&mut cols[1], &view);
-                            self.files(&mut cols[1], &view);
+                        ui.push_id(self.page, |ui| match self.page {
+                            Page::Home => self.home(ui, &view, running),
+                            Page::General => self.general(ui, running),
+                            Page::Devices => self.devices(ui),
+                            Page::Screens => self.layout(ui, &view, running),
+                            Page::Switching => self.switching(ui),
+                            Page::Clipboard => self.clipboard(ui, &view),
                         });
                     });
             });
+        if running {
+            self.verification(ctx);
+        }
         if self.last_save.elapsed() >= Duration::from_millis(350) {
             self.save_settings();
         }
