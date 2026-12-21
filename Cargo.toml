@@ -1,6 +1,6 @@
 [package]
 name = "mouse-anywhere"
-version = "0.2.0-beta.4"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 
@@ -30,7 +30,7 @@ windows-sys = { version = "0.59", features = [
 [target.'cfg(target_os="macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSLocale", "NSArray", "NSString"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPasteboard"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPasteboard", "NSWorkspace"] }
 
 [profile.dev]
 debug = 0

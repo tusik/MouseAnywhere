@@ -6,7 +6,7 @@ use crate::{
     router::{Axis, Cell, Direction, EdgeRange, EdgeRules, Router, Shared, LOCAL},
     settings::SharedPositions,
     transfer::{Progress, Transfer},
-    wire::{self, DeviceId, Event, Id, Key, Link, Packet, Screen, MAX_TEXT},
+    wire::{self, DeviceId, Event, Id, Key, Link, Packet, Screen, ScreenLayout, MAX_TEXT},
 };
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use std::{
@@ -81,10 +81,11 @@ pub struct DeviceView {
 
 #[derive(Default, Clone)]
 pub struct View {
+    // Only direct connections are selectable for file transfers and edits.
     pub peers: Vec<DeviceView>,
-    pub routes: Vec<(Id, Direction, Id, Direction)>,
+    pub layout: ScreenLayout,
+    pub local_screen: Id,
     pub unreachable: Option<String>,
-    pub active: Id,
     pub status: Message,
     pub clipboard_error: bool,
     pub file_status: Message,
@@ -150,6 +151,8 @@ struct Peer {
     clipboard: bool,
     file_sync: bool,
     transfer: Transfer,
+    // Last layout sent or received on this connection, in the host's ID space.
+    layout: Option<(Id, ScreenLayout)>,
 }
 impl Drop for Peer {
     fn drop(&mut self) {
@@ -183,7 +186,7 @@ fn accept(
     count: &Arc<AtomicUsize>,
     auth: &Auth,
 ) {
-    if count.load(Ordering::Acquire) >= 8 {
+    if count.load(Ordering::Acquire) >= wire::MAX_RECEIVERS {
         return;
     }
     if let Ok((s, _)) = listener.accept() {
@@ -405,6 +408,7 @@ impl Runtime {
                         clipboard: false,
                         file_sync: false,
                         transfer: Transfer::default(),
+                        layout: None,
                     },
                 );
                 if self.host {
@@ -430,6 +434,11 @@ impl Runtime {
                     return Ok(());
                 }
                 match packet {
+                    Packet::Layout(receiver, layout) => {
+                        if !self.host && peer.link.layout_sync && layout.valid_for(receiver) {
+                            peer.layout = Some((receiver, *layout));
+                        }
+                    }
                     Packet::ClipboardEnabled(enabled) => peer.clipboard = enabled,
                     Packet::FileSync(enabled) => {
                         peer.file_sync = enabled;
@@ -481,19 +490,53 @@ impl Runtime {
         }
         Ok(())
     }
+    fn sync_layout(&mut self, layout: &ScreenLayout) {
+        if !self.host {
+            return;
+        }
+        for (&id, peer) in &mut self.peers {
+            if !peer.link.layout_sync
+                || peer.layout.as_ref().is_some_and(|(_, last)| last == layout)
+            {
+                continue;
+            }
+            // Retry the newest snapshot on the next UI tick if a transfer filled the queue.
+            if peer
+                .link
+                .normal
+                .try_send(Packet::Layout(id, Box::new(layout.clone())))
+                .is_ok()
+            {
+                peer.layout = Some((id, layout.clone()));
+            }
+        }
+    }
+
     fn view(&self, local: &str) -> View {
         let r = self.router.lock().unwrap();
         let mut layout = r.layout();
         let routes = r.routes();
+        let edge_range = (self.host && r.edge).then_some(r.edge_range);
         let reachable = r.reachable();
         let mut active = r.active;
+        drop(r);
+        let mut synced = None;
         if !self.host {
-            layout.extend(self.peers.keys().map(|&id| (id, (-1, 0))));
-            if !self.focused {
-                active = self.peers.keys().next().copied().unwrap_or(LOCAL);
+            if let Some((&host, peer)) = self.peers.iter().next() {
+                if let Some((receiver, snapshot)) = &peer.layout {
+                    synced = Some((*receiver, snapshot));
+                    // Map only our own screen and the host into the direct peer list.
+                    let cell = |id| snapshot.screens.iter().find(|s| s.0 == id).unwrap().2;
+                    layout = vec![(LOCAL, cell(*receiver)), (host, cell(LOCAL))];
+                } else {
+                    // Older hosts only supply a connection preview.
+                    layout.push((host, (-1, 0)));
+                    if !self.focused {
+                        active = host;
+                    }
+                }
             }
         }
-        drop(r);
         let peers: Vec<_> = layout
             .into_iter()
             .filter_map(|(id, cell)| {
@@ -523,11 +566,29 @@ impl Runtime {
             .iter()
             .find(|p| self.host && !reachable.contains(&p.id))
             .map(|p| p.name.clone());
+        let (local_screen, layout) = if let Some((receiver, snapshot)) = synced {
+            (receiver, snapshot.clone())
+        } else {
+            let (x, y) = peers[0].cell;
+            let screens = peers
+                .iter()
+                .map(|p| (p.id, p.name.clone(), (p.cell.0 - x, p.cell.1 - y)))
+                .collect();
+            (
+                LOCAL,
+                ScreenLayout {
+                    screens,
+                    routes,
+                    active,
+                    edge_range,
+                },
+            )
+        };
         View {
             peers,
-            routes,
+            layout,
+            local_screen,
             unreachable,
-            active,
             status,
             clipboard_error: self.clip_error,
             file_status: self.file_status(),
@@ -618,7 +679,9 @@ fn run(
             p.transfer.pump(&p.link);
         }
         if last_view.elapsed() >= Duration::from_millis(80) {
-            *view.lock().unwrap() = runtime.view(&config.name);
+            let next = runtime.view(&config.name);
+            runtime.sync_layout(&next.layout);
+            *view.lock().unwrap() = next;
             last_view = Instant::now();
         }
     }
@@ -656,6 +719,7 @@ mod tests {
     fn join(app: &mut Runtime, id: Id, name: &str, device: Option<DeviceId>) -> Receiver<Packet> {
         let (tx, rx) = unbounded();
         let link = Link {
+            layout_sync: false,
             platform: None,
             fast: tx.clone(),
             normal: tx,
@@ -664,6 +728,105 @@ mod tests {
         app.event(Event::Joined(id, name.into(), app.size, link, device))
             .unwrap();
         rx
+    }
+
+    fn join_with_layout(app: &mut Runtime, id: Id, name: &str) -> Receiver<Packet> {
+        let rx = join(app, id, name, None);
+        app.peers.get_mut(&id).unwrap().link.layout_sync = true;
+        assert_eq!(rx.try_recv().unwrap(), Packet::ClipboardEnabled(false));
+        rx
+    }
+
+    #[test]
+    fn receiver_mirrors_live_layout_but_only_connects_to_host() {
+        use crate::router::{Direction::*, ScreenEdge};
+        let mut host = controller();
+        let mut client = controller();
+        client.host = false;
+        let _client_tx = join_with_layout(&mut client, 99, "host");
+        let a = join_with_layout(&mut host, 11, "A");
+        let b = join_with_layout(&mut host, 22, "B");
+        let mirror = |host: &mut Runtime, client: &mut Runtime| {
+            let layout = host.view("host").layout;
+            host.sync_layout(&layout);
+            let packet = a.try_recv().unwrap();
+            let bytes = postcard::to_allocvec(&packet).unwrap();
+            client
+                .event(Event::Message(99, postcard::from_bytes(&bytes).unwrap()))
+                .unwrap();
+            let view = client.view("A");
+            assert_eq!(view.layout, layout);
+            assert_eq!(view.local_screen, 11);
+            assert_eq!(view.peers.len(), 2);
+            assert_eq!(view.peers[1].id, 99);
+            assert_eq!(view.peers[1].name, "host");
+            assert!(client.positions.lock().unwrap().is_empty());
+            host.sync_layout(&layout);
+            assert!(a.is_empty());
+            view
+        };
+        let view = mirror(&mut host, &mut client);
+        assert_eq!(view.layout.screens.len(), 3);
+        assert!(matches!(b.try_recv(), Ok(Packet::Layout(22, _))));
+        host.command(Command::Place(11, LOCAL, Up));
+        host.command(Command::Place(22, 11, Left));
+        let view = mirror(&mut host, &mut client);
+        assert_eq!(view.peers[0].cell, (0, -1));
+        assert_eq!(view.layout.screens[2].2, (-1, -1));
+        host.router.lock().unwrap().active = 22;
+        assert_eq!(mirror(&mut host, &mut client).layout.active, 22);
+        host.router.lock().unwrap().active = LOCAL;
+        let mut rules = EdgeRules::default();
+        rules.disable(ScreenEdge {
+            device: String::new(),
+            side: Up,
+        });
+        host.command(Command::Edges(rules));
+        host.command(Command::Update(Options {
+            edge_range: EdgeRange { start: 25, end: 75 },
+            ..Options::default()
+        }));
+        let view = mirror(&mut host, &mut client);
+        assert!(!view.layout.routes.contains(&(LOCAL, Up, 11, Down)));
+        assert_eq!(view.layout.edge_range.unwrap().start, 25);
+        host.event(Event::Left(22)).unwrap();
+        assert_eq!(mirror(&mut host, &mut client).layout.screens.len(), 2);
+        let _b = join_with_layout(&mut host, 33, "B");
+        assert_eq!(mirror(&mut host, &mut client).layout.screens[2].0, 33);
+        host.command(Command::ResetLayout);
+        assert_eq!(mirror(&mut host, &mut client).peers[0].cell, (1, 0));
+    }
+
+    #[test]
+    fn layout_sync_skips_legacy_peers_and_ignores_invalid_or_reversed_updates() {
+        let mut host = controller();
+        let old = join(&mut host, 1, "old", None);
+        let new = join_with_layout(&mut host, 2, "new");
+        let layout = host.view("host").layout;
+        host.sync_layout(&layout);
+        assert_eq!(
+            old.try_iter().collect::<Vec<_>>(),
+            [Packet::ClipboardEnabled(false)]
+        );
+        let packet = new.try_recv().unwrap();
+        host.event(Event::Message(2, packet)).unwrap();
+        assert_eq!(host.view("host").local_screen, LOCAL);
+
+        let mut client = controller();
+        client.host = false;
+        let _rx = join_with_layout(&mut client, 3, "host");
+        client
+            .event(Event::Message(
+                3,
+                Packet::Layout(2, Box::new(layout.clone())),
+            ))
+            .unwrap();
+        let mut invalid = layout.clone();
+        invalid.screens[0].2 = (i32::MAX, i32::MIN);
+        client
+            .event(Event::Message(3, Packet::Layout(2, Box::new(invalid))))
+            .unwrap();
+        assert_eq!(client.view("new").layout, layout);
     }
 
     #[test]
@@ -684,7 +847,11 @@ mod tests {
             },
         );
         app.command(Command::Edges(rules));
-        assert!(app.view("host").routes.contains(&(LOCAL, Right, 2, Down)));
+        assert!(app
+            .view("host")
+            .layout
+            .routes
+            .contains(&(LOCAL, Right, 2, Down)));
         app.event(Event::Left(2)).unwrap();
         assert!(!app.router.lock().unwrap().motion(799, 300, 1, 0));
         let _b = join(&mut app, 42, "B2", Some([2; 16]));
@@ -785,6 +952,7 @@ mod tests {
             let (tx, rx) = unbounded();
             (
                 Link {
+                    layout_sync: false,
                     platform: Some(wire::Platform::Mac),
                     fast: tx.clone(),
                     normal: tx,

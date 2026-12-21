@@ -30,10 +30,10 @@ type Callback = unsafe extern "C" fn(Ref, u32, Ref, Ref) -> Ref;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
-    fn AXIsProcessTrusted() -> bool;
     fn CGPreflightPostEventAccess() -> bool;
     fn CGRequestPostEventAccess() -> bool;
     fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> Rect;
     fn CGWarpMouseCursorPosition(pt: Point) -> i32;
@@ -122,30 +122,136 @@ pub fn check_receiver_access() -> Result<(), Message> {
     }
 }
 
-// Only call the prompt API in response to the user's explicit request.
-pub fn request_post_access() {
-    unsafe {
-        if !CGPreflightPostEventAccess() {
-            CGRequestPostEventAccess();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Permission {
+    Control,
+    Monitor,
+}
+
+impl Permission {
+    fn settings_url(self) -> String {
+        let pane = if objc2::available!(macos = 13.0) {
+            "com.apple.settings.PrivacySecurity.extension"
+        } else {
+            "com.apple.preference.security"
+        };
+        let anchor = match self {
+            Self::Control => "Privacy_Accessibility",
+            Self::Monitor => "Privacy_ListenEvent",
+        };
+        format!("x-apple.systempreferences:{pane}?{anchor}")
+    }
+
+    fn open_settings(self) -> bool {
+        use objc2_app_kit::NSWorkspace;
+        use objc2_foundation::{NSString, NSURL};
+        objc2::rc::autoreleasepool(|_| {
+            NSURL::URLWithString(&NSString::from_str(&self.settings_url()))
+                .is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url))
+        })
+    }
+
+    fn allowed(self) -> bool {
+        unsafe {
+            match self {
+                Self::Control => CGPreflightPostEventAccess(),
+                Self::Monitor => CGPreflightListenEventAccess(),
+            }
         }
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessAction {
+    Idle,
+    SettingsOpened(Permission),
+    OpenFailed(Permission),
+}
+
 pub struct AccessReport {
-    pub accessibility: bool,
     pub post: bool,
     pub listen: Option<bool>,
     pub executable: std::path::PathBuf,
+    pub action: AccessAction,
+}
+
+impl AccessReport {
+    pub fn ready(&self) -> bool {
+        self.post && self.listen != Some(false)
+    }
+
+    pub fn app_path(&self) -> &std::path::Path {
+        self.executable
+            .ancestors()
+            .find(|p| p.extension().is_some_and(|ext| ext == "app"))
+            .unwrap_or(&self.executable)
+    }
+
+    pub fn reveal_in_finder(&self) {
+        use objc2_app_kit::NSWorkspace;
+        use objc2_foundation::{NSArray, NSString, NSURL};
+        objc2::rc::autoreleasepool(|_| {
+            let path = NSString::from_str(&self.app_path().to_string_lossy());
+            let url = NSURL::fileURLWithPath(&path);
+            NSWorkspace::sharedWorkspace()
+                .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
+        });
+    }
+
+    // Only the corresponding button may trigger a system prompt.
+    pub fn request(&mut self, permission: Permission) {
+        self.request_with(
+            permission,
+            |p| {
+                p.allowed()
+                    || unsafe {
+                        match p {
+                            Permission::Control => CGRequestPostEventAccess(),
+                            Permission::Monitor => CGRequestListenEventAccess(),
+                        }
+                    }
+            },
+            Permission::open_settings,
+        );
+    }
+
+    fn request_with(
+        &mut self,
+        permission: Permission,
+        request: impl FnOnce(Permission) -> bool,
+        open: impl FnOnce(Permission) -> bool,
+    ) {
+        let allowed = match permission {
+            Permission::Control => &mut self.post,
+            Permission::Monitor => match &mut self.listen {
+                Some(listen) => listen,
+                None => return,
+            },
+        };
+        if *allowed {
+            return;
+        }
+        *allowed = request(permission);
+        // macOS may remember a denial and return without showing another prompt.
+        self.action = if *allowed {
+            AccessAction::Idle
+        } else if open(permission) {
+            AccessAction::SettingsOpened(permission)
+        } else {
+            AccessAction::OpenFailed(permission)
+        };
+    }
 }
 
 pub fn access_report(controller: bool) -> AccessReport {
     AccessReport {
-        accessibility: unsafe { AXIsProcessTrusted() },
-        post: unsafe { CGPreflightPostEventAccess() },
-        listen: controller.then(|| unsafe { CGPreflightListenEventAccess() }),
+        post: Permission::Control.allowed(),
+        listen: controller.then(|| Permission::Monitor.allowed()),
         executable: std::env::current_exe().unwrap_or_default(),
+        action: AccessAction::Idle,
     }
 }
+
 struct Context {
     router: Shared,
     tap: Ref,
@@ -304,5 +410,60 @@ pub(super) fn wheel(x: i32, y: i32) {
             -x / 3,
             0,
         ));
+    }
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+
+    fn report(listen: Option<bool>) -> AccessReport {
+        AccessReport {
+            post: false,
+            listen,
+            executable: "/Applications/MouseAnywhere.app/Contents/MacOS/MouseAnywhere".into(),
+            action: AccessAction::Idle,
+        }
+    }
+
+    #[test]
+    fn receiver_only_requests_control_and_reveals_the_bundle() {
+        let mut r = report(None);
+        assert_eq!(
+            r.app_path(),
+            std::path::Path::new("/Applications/MouseAnywhere.app")
+        );
+        r.request_with(Permission::Monitor, |_| panic!(), |_| panic!());
+        assert!(!r.ready());
+        r.request_with(Permission::Control, |_| true, |_| panic!());
+        assert!(r.ready());
+        r.request_with(Permission::Control, |_| panic!(), |_| panic!());
+    }
+
+    #[test]
+    fn host_permissions_have_separate_prompts_and_settings() {
+        let mut r = report(Some(false));
+        for p in [Permission::Control, Permission::Monitor] {
+            assert!(!r.ready());
+            r.request_with(p, |_| false, |target| target == p);
+            assert_eq!(r.action, AccessAction::SettingsOpened(p));
+            r.request_with(p, |_| false, |_| false);
+            assert_eq!(r.action, AccessAction::OpenFailed(p));
+            r.request_with(p, |target| target == p, |_| panic!());
+            assert_eq!(r.action, AccessAction::Idle);
+        }
+        assert!(r.ready());
+        assert!(Permission::Control
+            .settings_url()
+            .ends_with("?Privacy_Accessibility"));
+        assert!(Permission::Monitor
+            .settings_url()
+            .ends_with("?Privacy_ListenEvent"));
+    }
+
+    #[test]
+    #[ignore = "opens the macOS privacy pane for manual inspection"]
+    fn reveal_control_settings() {
+        assert!(Permission::Control.open_settings());
     }
 }

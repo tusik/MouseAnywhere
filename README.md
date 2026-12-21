@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/tusik/MouseAnywhere/releases/latest/download/mouse-anywhere.exe"><strong>下载 Windows 版</strong></a>　·　
-  <a href="https://github.com/tusik/MouseAnywhere/releases/latest"><strong>下载 macOS 版</strong></a>　·　
+  <a href="https://github.com/tusik/MouseAnywhere/releases/latest/download/MouseAnywhere-macOS.dmg"><strong>下载 macOS 版</strong></a>　·　
   <a href="https://github.com/tusik/MouseAnywhere/releases">所有版本</a>
 </p>
 
@@ -26,14 +26,14 @@
 
 连接键鼠的电脑叫**主控机**，由它控制的电脑叫**接收机**。Windows 和 Mac 都能当主控机，最多同时连接 8 台接收机。
 
-[v0.2.0.beta.4 预发布版](https://github.com/tusik/MouseAnywhere/releases/tag/v0.2.0.beta.4) 支持手动输入 IP 请求主控验证。即使主控机关闭局域网发现，也能核对六位验证码配对。请在两台电脑上安装 Beta 4 以使用此功能。页面顶部的下载链接指向稳定版。
+请在主控机和接收机上都安装 [v0.2.0 正式版](https://github.com/tusik/MouseAnywhere/releases/tag/v0.2.0)。连接后，接收机会同步显示主控机上的屏幕排列、穿屏边缘和当前控制的屏幕。
 
 从首个 Beta 升级后，请在接收机点击 **重新配对**，核对两端的六位验证码。使用密钥连接时，请重新复制主控机的密钥。[了解密钥存储变化](docs/usage.md#设置和密钥保存在哪里)
 
 - **Windows**　直接运行 `mouse-anywhere.exe`。如果防火墙弹出提示，只允许可信的专用网络。
 - **macOS**　打开 `MouseAnywhere-macOS.dmg`，将左侧的 MouseAnywhere 拖到右侧的「应用程序」文件夹。复制完成后推出镜像，从「应用程序」启动。旧版本提供 ZIP，解压后同样将应用拖到「应用程序」。
 
-首次在 Mac 上使用时，在 **系统设置 → 隐私与安全性 → 辅助功能** 中授权，作为主控机时还需检查 **输入监控**。授权后重启应用。当前发布包使用临时签名，未经 Apple 公证。
+首次在 Mac 上使用时，先在主页选择角色。若右上角出现 **设置权限**，点击进入。接收机只需开启 **键鼠控制**，主控机还会检查 **输入监控**。点击 **去开启** 可进入对应的系统设置，返回应用时会自动复查。[查看 macOS 授权步骤](docs/usage.md#首次运行需要哪些权限)。当前发布包使用临时签名，未经 Apple 公证。
 
 ### 连接两台电脑
 

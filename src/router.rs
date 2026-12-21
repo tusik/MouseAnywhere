@@ -169,7 +169,7 @@ impl EdgeRules {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EdgeRange {
     pub start: u8,
     pub end: u8,
@@ -577,6 +577,7 @@ mod tests {
             id.to_string(),
             screen,
             Link {
+                layout_sync: false,
                 platform: None,
                 fast: tx.clone(),
                 normal: tx,

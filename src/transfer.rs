@@ -246,6 +246,7 @@ mod tests {
         let (tx, rx) = unbounded();
         (
             Link {
+                layout_sync: false,
                 platform: None,
                 fast: tx.clone(),
                 normal: tx,

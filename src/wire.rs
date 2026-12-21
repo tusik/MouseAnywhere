@@ -1,5 +1,6 @@
 pub mod pairing;
 use crate::i18n::Message;
+use crate::router::{Cell, Direction, EdgeRange, LOCAL};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use pairing::Auth;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,8 @@ pub const MAX_TEXT: usize = 48 * 1024;
 pub type Id = u64;
 pub type DeviceId = [u8; 16];
 pub type Key = [u8; 32];
+pub const MAX_RECEIVERS: usize = 8;
+const LAYOUT_SYNC: u8 = 1;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,6 +42,45 @@ pub const LOCAL_PLATFORM: Platform = if cfg!(windows) {
 } else {
     Platform::Mac
 };
+
+// Display IDs are scoped to the host's current session. Do not send saved
+// device identities, pairing records or offline screen positions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenLayout {
+    pub screens: Vec<(Id, String, Cell)>,
+    pub routes: Vec<(Id, Direction, Id, Direction)>,
+    pub active: Id,
+    pub edge_range: Option<EdgeRange>,
+}
+
+impl ScreenLayout {
+    pub fn valid_for(&self, receiver: Id) -> bool {
+        let contains = |id| self.screens.iter().any(|s| s.0 == id);
+        (2..=MAX_RECEIVERS + 1).contains(&self.screens.len())
+            && receiver != LOCAL
+            && contains(LOCAL)
+            && contains(receiver)
+            && contains(self.active)
+            && self
+                .screens
+                .iter()
+                .enumerate()
+                .all(|(i, (id, name, cell))| {
+                    valid_name(name)
+                        && cell.0.unsigned_abs() <= MAX_RECEIVERS as u32
+                        && cell.1.unsigned_abs() <= MAX_RECEIVERS as u32
+                        && !self.screens[..i].iter().any(|s| s.0 == *id || s.2 == *cell)
+                })
+            && self.routes.len() <= self.screens.len() * Direction::ALL.len()
+            && self
+                .routes
+                .iter()
+                .all(|&(a, _, b, _)| a != b && contains(a) && contains(b))
+            && self
+                .edge_range
+                .is_none_or(|r| r.start < r.end && r.end <= 100)
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub enum Packet {
@@ -61,11 +103,13 @@ pub enum Packet {
     ClipData(Vec<u8>),
     ClipFinish(bool),
     ClipResult(Id, bool),
+    Layout(Id, Box<ScreenLayout>),
 }
 
 #[derive(Clone)]
 pub struct Link {
     pub platform: Option<Platform>,
+    pub layout_sync: bool,
     pub fast: Sender<Packet>,
     pub normal: Sender<Packet>,
     pub closed: Arc<AtomicBool>,
@@ -186,20 +230,39 @@ fn receive(
     )?)?)
 }
 
+struct Hello {
+    name: String,
+    size: Screen,
+    platform: Option<Platform>,
+    device: Option<DeviceId>,
+    layout_sync: bool,
+}
+
 // Original clients decode only the Hello prefix with postcard::from_bytes.
 // Keep that prefix intact so mixed-version pairs can still use basic features.
-fn decode_hello(bytes: &[u8]) -> Result<(String, Screen, Option<Platform>, Option<DeviceId>)> {
+fn decode_hello(bytes: &[u8]) -> Result<Hello> {
     let (Packet::Hello(name, size), extra) = postcard::take_from_bytes(bytes)? else {
         return Err("invalid handshake".into());
     };
-    if extra.is_empty() {
-        return Ok((name, size, None, None));
+    let mut hello = Hello {
+        name,
+        size,
+        platform: None,
+        device: None,
+        layout_sync: false,
+    };
+    if !extra.is_empty() {
+        let (platform, extra) = postcard::take_from_bytes(extra)?;
+        hello.platform = Some(platform);
+        if !extra.is_empty() {
+            let (device, features) = postcard::take_from_bytes(extra)?;
+            hello.device = Some(device);
+            hello.layout_sync = features
+                .first()
+                .is_some_and(|flags| flags & LAYOUT_SYNC != 0);
+        }
     }
-    let (platform, extra) = postcard::take_from_bytes(extra)?;
-    let device = (!extra.is_empty())
-        .then(|| postcard::from_bytes(extra))
-        .transpose()?;
-    Ok((name, size, Some(platform), device))
+    Ok(hello)
 }
 
 fn send(stream: &mut TcpStream, cipher: &Cipher, p: &impl Serialize, buf: &mut [u8]) -> Result<()> {
@@ -255,10 +318,21 @@ pub fn connect(
     send(
         &mut stream,
         &cipher,
-        &(Packet::Hello(name, size), LOCAL_PLATFORM, device),
+        &(
+            Packet::Hello(name, size),
+            LOCAL_PLATFORM,
+            device,
+            LAYOUT_SYNC,
+        ),
         &mut encrypted,
     )?;
-    let (name, screen, platform, device) = decode_hello(read_payload(
+    let Hello {
+        name,
+        size: screen,
+        platform,
+        device,
+        layout_sync,
+    } = decode_hello(read_payload(
         &mut stream,
         &cipher,
         &mut encrypted,
@@ -275,6 +349,7 @@ pub fn connect(
     verified.activate(&auth, device, &name, &closed)?;
     let link = Link {
         platform,
+        layout_sync,
         fast,
         normal,
         closed: closed.clone(),
@@ -314,14 +389,18 @@ mod tests {
         let hello = Packet::Hello("Mac".into(), Screen { w: 800, h: 600 });
         let old = postcard::to_allocvec(&hello).unwrap();
         let new = postcard::to_allocvec(&(&hello, Platform::Mac)).unwrap();
-        assert_eq!(decode_hello(&old).unwrap().2, None);
-        assert_eq!(decode_hello(&new).unwrap().2, Some(Platform::Mac));
+        assert_eq!(decode_hello(&old).unwrap().platform, None);
+        assert_eq!(decode_hello(&new).unwrap().platform, Some(Platform::Mac));
         assert_eq!(postcard::from_bytes::<Packet>(&new).unwrap(), hello);
         let identified = postcard::to_allocvec(&(&hello, Platform::Mac, [7u8; 16])).unwrap();
-        assert_eq!(decode_hello(&identified).unwrap().3, Some([7; 16]));
+        assert_eq!(decode_hello(&identified).unwrap().device, Some([7; 16]));
+        assert!(!decode_hello(&identified).unwrap().layout_sync);
+        let extended =
+            postcard::to_allocvec(&(&hello, Platform::Mac, [7u8; 16], LAYOUT_SYNC)).unwrap();
+        assert!(decode_hello(&extended).unwrap().layout_sync);
         assert_eq!(
-            postcard::from_bytes::<(Packet, Platform)>(&identified).unwrap(),
-            (hello, Platform::Mac)
+            postcard::from_bytes::<(Packet, Platform, DeviceId)>(&extended).unwrap(),
+            (hello, Platform::Mac, [7; 16])
         );
     }
 
@@ -379,6 +458,19 @@ mod tests {
         };
         assert_eq!(name, "客机");
         assert_eq!(tx.platform, Some(LOCAL_PLATFORM));
+        assert!(tx.layout_sync && rx.layout_sync);
+        let layout = ScreenLayout {
+            screens: vec![(LOCAL, "主机".into(), (0, 0)), (id, name.clone(), (0, -1))],
+            routes: vec![(LOCAL, Direction::Up, id, Direction::Down)],
+            active: LOCAL,
+            edge_range: Some(EdgeRange::FULL),
+        };
+        assert!(tx.send(Packet::Layout(id, Box::new(layout.clone()))));
+        let Event::Message(_, Packet::Layout(receiver_id, received)) = next(&client) else {
+            panic!("missing layout")
+        };
+        assert_eq!(receiver_id, id);
+        assert_eq!(*received, layout);
         let mut router = Router::new(size);
         router.add(id, name, remote, tx.clone());
         router.motion(1919, 300, 5, 0);

@@ -393,6 +393,7 @@ mod tests {
         let (tx, rx) = bounded(16);
         (
             Link {
+                layout_sync: false,
                 platform: Some(crate::wire::Platform::Mac),
                 fast: tx.clone(),
                 normal: tx,

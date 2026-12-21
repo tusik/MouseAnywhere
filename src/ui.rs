@@ -18,6 +18,8 @@ use std::{
 };
 
 mod pairing;
+#[cfg(target_os = "macos")]
+mod permissions;
 mod theme;
 use theme::*;
 
@@ -477,6 +479,10 @@ impl App {
     fn navigate(&mut self, page: Page) {
         self.show_key = false;
         self.removing = None;
+        #[cfg(target_os = "macos")]
+        if page == Page::General {
+            self.access = None;
+        }
         self.page = page;
     }
 
@@ -502,8 +508,16 @@ impl App {
                 if ui.button(text(label, 15., INK)).clicked() {
                     self.navigate(target);
                 }
+                #[cfg(target_os = "macos")]
+                if !running
+                    && self.page == Page::Home
+                    && self.access.as_ref().is_some_and(|report| !report.ready())
+                    && inline_action(ui, lang.text("设置权限", "Set up permissions")).clicked()
+                {
+                    self.navigate(Page::General);
+                }
                 if self.prefs.host
-                    && view.active != LOCAL
+                    && view.layout.active != LOCAL
                     && inline_action(ui, lang.text("回到本机  F10", "Return here  F10")).clicked()
                 {
                     self.send(Command::Home);
@@ -531,10 +545,11 @@ impl App {
         ui.vertical(|ui| {
             let editing = self.page == Page::Screens;
             let editable = running && self.prefs.host && view.peers.len() >= 2;
+            let synced = !self.prefs.host && view.local_screen != LOCAL;
             ui.horizontal(|ui| {
                 title(
                     ui,
-                    if self.prefs.host {
+                    if self.prefs.host || synced {
                         lang.text("屏幕排列", "Screen layout")
                     } else {
                         lang.text("连接示意", "Connection preview")
@@ -542,6 +557,11 @@ impl App {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if !editing {
+                        if synced {
+                            note(ui, lang.text("与主控机同步", "Synced with host"));
+                        } else if !self.prefs.host && view.peers.len() >= 2 {
+                            note(ui, lang.text("未收到主控机的排列", "No layout from host"));
+                        }
                         if self.prefs.host
                             && inline_action(ui, lang.text("调整排列", "Edit layout")).clicked()
                         {
@@ -587,9 +607,10 @@ impl App {
                     },
                 ]
             } else {
-                view.peers
+                view.layout
+                    .screens
                     .iter()
-                    .map(|p| (p.id, p.name.as_str(), p.cell))
+                    .map(|(id, name, cell)| (*id, name.as_str(), *cell))
                     .collect()
             };
             let (mut left, mut top) = devices[0].2;
@@ -624,8 +645,13 @@ impl App {
                             let next = dir.adjacent(cell);
                             if devices.iter().any(|d| {
                                 d.2 == next
-                                    && (!editable
-                                        || view.routes.contains(&(id, dir, d.0, dir.opposite())))
+                                    && (!(editable || synced)
+                                        || view.layout.routes.contains(&(
+                                            id,
+                                            dir,
+                                            d.0,
+                                            dir.opposite(),
+                                        )))
                             }) {
                                 p.line_segment(
                                     [center(cell), center(next)],
@@ -635,7 +661,7 @@ impl App {
                         }
                     }
                     for &(id, name, cell) in &devices {
-                        let active = id == view.active;
+                        let active = id == view.layout.active;
                         let at = center(cell);
                         let rect = Rect::from_center_size(at, vec2((pitch.x - 18.).min(142.), 68.));
                         let (color, fill) = if active {
@@ -651,11 +677,11 @@ impl App {
                             [foot - vec2(14., 0.), foot + vec2(14., 0.)],
                             Stroke::new(3.0f32, color),
                         );
-                        let subtitle = if id == LOCAL {
+                        let subtitle = if id == view.local_screen {
                             lang.text("本机", "Local")
                         } else if demo {
                             lang.text("尚未连接", "Offline")
-                        } else if self.prefs.host {
+                        } else if self.prefs.host || (synced && id != LOCAL) {
                             lang.text("接收机", "Receiver")
                         } else {
                             lang.text("主控机", "Host")
@@ -678,10 +704,10 @@ impl App {
                         if active {
                             cursor(p, at + vec2(rect.width() * 0.32, 5.), 0.76, ACCENT);
                         }
-                        if editable && self.prefs.options.edge {
+                        if let Some(range) = view.layout.edge_range.filter(|_| editable || synced) {
                             for dir in Direction::ALL {
-                                if view.routes.iter().any(|r| r.0 == id && r.1 == dir) {
-                                    mark_edge(p, rect, dir, self.prefs.options.edge_range);
+                                if view.layout.routes.iter().any(|r| r.0 == id && r.1 == dir) {
+                                    mark_edge(p, rect, dir, range);
                                 }
                             }
                         }
@@ -817,6 +843,7 @@ impl App {
                     side,
                 };
                 let automatic = view
+                    .layout
                     .routes
                     .iter()
                     .find(|r| Some(r.0) == source_id && r.1 == side)
@@ -1199,104 +1226,11 @@ impl App {
                         | Message::MacMonitor
                         | Message::MacListener
                 )
-                && inline_action(ui, lang.text("检查权限", "Check permissions")).clicked()
+                && inline_action(ui, lang.text("设置权限", "Set up permissions")).clicked()
             {
                 self.navigate(Page::General);
-                self.access = Some(crate::platform::access_report(self.prefs.host));
             }
         });
-    }
-
-    #[cfg(target_os = "macos")]
-    fn permissions(&mut self, ui: &mut Ui) {
-        let lang = self.locale;
-        use crate::platform;
-        let mut refresh = inline_action(ui, lang.text("检查权限", "Check permissions")).clicked();
-        if let Some(report) = &self.access {
-            let status = |allowed| {
-                if allowed {
-                    lang.text("通过", "Allowed")
-                } else {
-                    lang.text("未通过", "Denied")
-                }
-            };
-            note(
-                ui,
-                format!(
-                    "{} {}  ·  {} {}",
-                    lang.text("键鼠控制", "Input control"),
-                    status(report.post),
-                    lang.text("辅助功能", "Accessibility"),
-                    status(report.accessibility)
-                ),
-            );
-            if let Some(listen) = report.listen {
-                note(
-                    ui,
-                    format!(
-                        "{} {}  ·  {}",
-                        lang.text("输入监控", "Input Monitoring"),
-                        status(listen),
-                        lang.text(
-                            "主控以实际监听结果为准",
-                            "Actual access is checked when sharing starts"
-                        )
-                    ),
-                );
-            } else if report.post {
-                ui.colored_label(
-                    SUCCESS,
-                    lang.text(
-                        "接收端所需权限已通过，可以连接主控机。",
-                        "Permissions granted. You can connect to the host.",
-                    ),
-                );
-            } else if report.accessibility {
-                note(
-                    ui,
-                    lang.text(
-                        "辅助功能已开启，但 macOS 尚未允许本程序发送键鼠事件。",
-                        "Accessibility is on, but macOS still blocks keyboard and mouse control.",
-                    ),
-                );
-            }
-            ui.add(
-                Label::new(format!(
-                    "{}\n{}",
-                    lang.text("正在运行", "Running app"),
-                    report.executable.display()
-                ))
-                .wrap(),
-            );
-            if !report.post && report.executable.ends_with("Contents/MacOS/MouseAnywhere") {
-                note(
-                    ui,
-                    lang.text("若开关已开启仍失败，请退出应用，移除旧授权，重新添加上述路径对应的 .app。", "If access is on but still fails, quit the app, remove the old entry and add the .app shown above."),
-                );
-            } else if !report.post {
-                note(
-                    ui,
-                    lang.text("当前直接运行了可执行文件。建议从访达打开已授权的 MouseAnywhere.app。", "You’re running the executable directly. Open the authorized MouseAnywhere.app in Finder."),
-                );
-            }
-            if !report.post
-                && ui
-                    .button(lang.text(
-                        "向系统申请键鼠控制权限",
-                        "Request keyboard and mouse control",
-                    ))
-                    .clicked()
-            {
-                platform::request_post_access();
-                refresh = true;
-            }
-        }
-        if refresh {
-            self.access = Some(platform::access_report(self.prefs.host));
-            if self.session.as_ref().is_some_and(|s| !s.running()) {
-                self.session = None;
-            }
-        }
     }
 
     fn credential_error(&self, ui: &mut Ui) {
@@ -1311,6 +1245,11 @@ impl App {
 
     fn general(&mut self, ui: &mut Ui, running: bool) {
         let lang = self.locale;
+        #[cfg(target_os = "macos")]
+        if !running {
+            self.permissions(ui);
+            divider(ui);
+        }
         ui.horizontal(|ui| {
             ui.label(lang.text("界面语言 / Language", "Language / 界面语言"));
             let previous = self.prefs.language;
@@ -1399,12 +1338,6 @@ impl App {
             }
         }
         self.credential_error(ui);
-        #[cfg(target_os = "macos")]
-        if !running {
-            divider(ui);
-            title(ui, lang.text("macOS 权限", "macOS permissions"));
-            self.permissions(ui);
-        }
     }
 
     fn switching(&mut self, ui: &mut Ui) {
@@ -1647,17 +1580,16 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        if self.prefs.language == Language::System
-            && ctx.input(|i| {
-                i.events
-                    .iter()
-                    .any(|e| matches!(e, Event::WindowFocused(true)))
-            })
-        {
+        let refocused = ctx.input(|i| i.events.contains(&Event::WindowFocused(true)));
+        if self.prefs.language == Language::System && refocused {
             self.locale = Language::System.resolve();
         }
         let running = self.session.as_ref().is_some_and(Session::running);
         let view = self.session.as_ref().map(Session::view).unwrap_or_default();
+        #[cfg(target_os = "macos")]
+        if !running && (refocused || (self.page == Page::Home && self.access.is_none())) {
+            self.access = Some(crate::platform::access_report(self.prefs.host));
+        }
         self.update_discovery(running, &view);
         if self.prefs.host {
             for peer in view.peers.iter().filter(|p| p.id != LOCAL) {

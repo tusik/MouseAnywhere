@@ -166,14 +166,10 @@ impl Message {
         let text = match self {
             Self::Empty => "",
             Self::NameRequired => lang.text("请输入电脑名称", "Enter a computer name."),
-            Self::InvalidKey => lang.text(
-                "本机密钥无效",
-                "The local pairing key is invalid.",
-            ),
-            Self::HostRequired => lang.text(
-                "请输入主控机 IPv4 地址",
-                "Enter the host’s IPv4 address.",
-            ),
+            Self::InvalidKey => lang.text("本机密钥无效", "The local pairing key is invalid."),
+            Self::HostRequired => {
+                lang.text("请输入主控机 IPv4 地址", "Enter the host’s IPv4 address.")
+            }
             Self::KeyRequired => lang.text(
                 "请粘贴主控机「手动配对」里的 64 位密钥",
                 "Paste the 64-character key from Manual pairing on the host.",
@@ -191,8 +187,14 @@ impl Message {
                 "连接失败，请检查地址、局域网及防火墙",
                 "Can’t connect. Check the address, local network and firewall.",
             ),
-            Self::PairCancelled => lang.text("配对未完成，请确认对方允许新设备加入后重试。", "Pairing didn’t finish. Check that the host allows pairing and try again."),
-            Self::ResumeFailed => lang.text("无法验证已配对设备，请在两端移除设备后重新配对。","Couldn’t verify this device. Remove it on both computers and pair again."),
+            Self::PairCancelled => lang.text(
+                "配对未完成，请确认对方允许新设备加入后重试。",
+                "Pairing didn’t finish. Check that the host allows pairing and try again.",
+            ),
+            Self::ResumeFailed => lang.text(
+                "无法验证已配对设备，请在两端移除设备后重新配对。",
+                "Couldn’t verify this device. Remove it on both computers and pair again.",
+            ),
             Self::PairFailed => lang.text(
                 "配对失败，请确认密钥和软件版本",
                 "Pairing failed. Check the key and app version on both computers.",
@@ -211,10 +213,9 @@ impl Message {
             ),
             Self::Waiting => lang.text("等待其他电脑加入", "Waiting for other computers"),
             Self::Connecting => lang.text("正在连接主控机…", "Connecting to host…"),
-            Self::ReceivingInput => lang.text(
-                "正在接收键鼠输入",
-                "Receiving keyboard and mouse input",
-            ),
+            Self::ReceivingInput => {
+                lang.text("正在接收键鼠输入", "Receiving keyboard and mouse input")
+            }
             Self::ConnectedToHost => lang.text("已连接主控机", "Connected to host"),
             Self::Disconnected => lang.text("连接已断开", "Connection lost"),
             Self::InvalidFile => lang.text(
@@ -231,10 +232,7 @@ impl Message {
                 "Can’t write to this folder. Choose another folder.",
             ),
             Self::Declined => lang.text("已拒绝文件", "File declined"),
-            Self::PeerDeclined => lang.text(
-                "对方已拒绝",
-                "The other computer declined the file.",
-            ),
+            Self::PeerDeclined => lang.text("对方已拒绝", "The other computer declined the file."),
             Self::ReceiveFailed => lang.text(
                 "接收失败，未保存文件",
                 "Transfer failed. The file wasn’t saved.",
@@ -255,10 +253,7 @@ impl Message {
                 "文件总大小超过 512 MiB，请使用文件传输",
                 "Files exceed 512 MiB. Use File transfer instead.",
             ),
-            Self::TooMany => lang.text(
-                "一次最多复制 64 个文件",
-                "Copy up to 64 files at a time.",
-            ),
+            Self::TooMany => lang.text("一次最多复制 64 个文件", "Copy up to 64 files at a time."),
             Self::LocalOnly => lang.text("仅支持本机文件", "Only local files are supported."),
             #[cfg(windows)]
             Self::NetworkFile => lang.text(
@@ -272,10 +267,9 @@ impl Message {
             ),
             Self::ClipboardRead => lang.text("无法读取复制的文件", "Can’t read the copied file."),
             Self::SizeFailed => lang.text("无法读取文件大小", "Can’t read the file size."),
-            Self::CacheFailed => lang.text(
-                "无法创建剪贴板缓存",
-                "Can’t create the clipboard cache.",
-            ),
+            Self::CacheFailed => {
+                lang.text("无法创建剪贴板缓存", "Can’t create the clipboard cache.")
+            }
             Self::TempFileFailed => lang.text(
                 "无法创建临时文件，请检查文件名",
                 "Can’t create a temporary file. Check the file name.",
@@ -312,18 +306,18 @@ impl Message {
             ),
             #[cfg(target_os = "macos")]
             Self::MacAccess => lang.text(
-                "macOS 未允许当前程序发送键鼠事件。请点「检查权限」核对程序路径和控制权限，再重试连接。",
-                "macOS blocked keyboard and mouse control. Click “Check permissions” to verify the app path and access, then reconnect.",
+                "请在「设置权限」中开启键鼠控制，再连接主控机。",
+                "Open “Set up permissions” and allow input control before connecting.",
             ),
             #[cfg(target_os = "macos")]
             Self::MacControl => lang.text(
-                "无法创建键鼠监听。当前程序未获键鼠控制权限，请点「检查权限」核对程序路径。",
-                "Input control denied. Click “Check permissions” to verify the app path.",
+                "请在「设置权限」中开启键鼠控制，再开始共享。",
+                "Open “Set up permissions” and allow input control before sharing.",
             ),
             #[cfg(target_os = "macos")]
             Self::MacMonitor => lang.text(
-                "无法创建键鼠监听。键鼠控制权限已通过，请核对「输入监控」并重启应用。",
-                "Input control granted. Check Input Monitoring and restart the app.",
+                "请在「设置权限」中开启输入监控，再开始共享。",
+                "Open “Set up permissions” and allow Input Monitoring before sharing.",
             ),
             #[cfg(target_os = "macos")]
             Self::MacLocked => lang.text(
@@ -331,20 +325,25 @@ impl Message {
                 "Permissions granted. Sign in, unlock the screen and try again.",
             ),
             #[cfg(target_os = "macos")]
-            Self::MacListener => lang.text(
-                "无法创建输入监听",
-                "Couldn’t start input monitoring.",
-            ),
-            Self::Connected(n) => return match lang {
-                Locale::Zh => format!("已连接 {n} 台电脑"),
-                Locale::En if *n == 1 => "1 computer connected".into(),
-                Locale::En => format!("{n} computers connected"),
-            },
+            Self::MacListener => lang.text("无法创建输入监听", "Couldn’t start input monitoring."),
+            Self::Connected(n) => {
+                return match lang {
+                    Locale::Zh => format!("已连接 {n} 台电脑"),
+                    Locale::En if *n == 1 => "1 computer connected".into(),
+                    Locale::En => format!("{n} computers connected"),
+                }
+            }
             Self::ClipboardReceiving(p) => {
-                return format!("{} · {p}%", lang.text("文件剪贴板正在接收", "Receiving clipboard files"));
+                return format!(
+                    "{} · {p}%",
+                    lang.text("文件剪贴板正在接收", "Receiving clipboard files")
+                );
             }
             Self::ClipboardSending(p) => {
-                return format!("{} · {p}%", lang.text("文件剪贴板正在发送", "Sending clipboard files"));
+                return format!(
+                    "{} · {p}%",
+                    lang.text("文件剪贴板正在发送", "Sending clipboard files")
+                );
             }
             Self::WaitingForSave(name) => {
                 return format!("{} · {name}", lang.text("等待保存", "Waiting for save"));
@@ -353,7 +352,10 @@ impl Message {
                 return format!("{} · {name}", lang.text("正在发送", "Sending"));
             }
             Self::WaitingForPeer(name) => {
-                return format!("{} · {name}", lang.text("等待对方接收", "Waiting for acceptance"));
+                return format!(
+                    "{} · {name}",
+                    lang.text("等待对方接收", "Waiting for acceptance")
+                );
             }
             Self::Receiving(name) => {
                 return format!("{} · {name}", lang.text("正在接收", "Receiving"));
@@ -365,17 +367,30 @@ impl Message {
                 return format!("{} · {name}", lang.text("发送完成", "Sent"));
             }
             Self::ListenFailed(port, e) => {
-                return format!("{} {port} · {e}", lang.text("无法监听端口", "Can’t listen on port"));
+                return format!(
+                    "{} {port} · {e}",
+                    lang.text("无法监听端口", "Can’t listen on port")
+                );
             }
             Self::SettingsUnavailable => lang.text(
                 "找不到用户配置目录，本次使用默认设置。",
                 "Settings folder unavailable. Using defaults for this session.",
             ),
-            Self::SettingsRead(e) => return format!("{} {e}", lang.text(
-                "无法读取设置，本次使用默认值并保留原文件。",
-                "Couldn’t load settings. Using defaults and keeping the original file.",
-            )),
-            Self::SettingsWrite(e) => return format!("{} {e}", lang.text("设置未保存。", "Couldn’t save settings.")),
+            Self::SettingsRead(e) => {
+                return format!(
+                    "{} {e}",
+                    lang.text(
+                        "无法读取设置，本次使用默认值并保留原文件。",
+                        "Couldn’t load settings. Using defaults and keeping the original file.",
+                    )
+                )
+            }
+            Self::SettingsWrite(e) => {
+                return format!(
+                    "{} {e}",
+                    lang.text("设置未保存。", "Couldn’t save settings.")
+                )
+            }
         };
         text.to_owned()
     }
