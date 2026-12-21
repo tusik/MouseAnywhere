@@ -1,5 +1,9 @@
 use crate::wire::{Packet, Screen};
 use std::collections::HashSet;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::*;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -8,6 +12,14 @@ pub use windows::*;
 mod mac;
 #[cfg(target_os = "macos")]
 pub use mac::*;
+
+#[cfg(not(target_os = "linux"))]
+pub fn session_screen(host: bool) -> Result<Screen, crate::i18n::Message> {
+    if !host {
+        check_receiver_access()?;
+    }
+    Ok(screen())
+}
 
 #[derive(Default)]
 pub struct Injector {
@@ -104,6 +116,8 @@ mod tests {
     #[test]
     #[ignore = "requests display wake on the current desktop"]
     fn system_accepts_display_wake() {
+        #[cfg(target_os = "linux")]
+        session_screen(false).unwrap();
         let mut injector = Injector::default();
         assert!(injector.display.wake());
         assert!(injector.display.wake());

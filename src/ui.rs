@@ -103,6 +103,14 @@ fn setup(ctx: &Context) {
         format!("{windows}/Fonts/simhei.ttf"),
         "/System/Library/Fonts/PingFang.ttc".into(),
         "/System/Library/Fonts/STHeiti Light.ttc".into(),
+        #[cfg(target_os = "linux")]
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".into(),
+        #[cfg(target_os = "linux")]
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into(),
+        #[cfg(target_os = "linux")]
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc".into(),
+        #[cfg(target_os = "linux")]
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc".into(),
     ] {
         if let Ok(data) = std::fs::read(path) {
             fonts
@@ -1427,10 +1435,10 @@ impl App {
         changed |= toggle(
             ui,
             &mut self.prefs.options.adapt_shortcuts,
-            lang.text("跨系统快捷键适配", "Map Windows shortcuts to Mac"),
+            lang.text("跨系统快捷键适配", "Map shortcuts between systems"),
             lang.text(
-                "Windows Ctrl 对应 Mac Command，Win 对应 Control",
-                "Ctrl acts as Command, Win acts as Control",
+                "Windows / Linux 的 Ctrl 对应 Mac Command，Win / Super 对应 Control",
+                "Ctrl maps to Mac Command, Win / Super maps to Control",
             ),
         );
         if changed {

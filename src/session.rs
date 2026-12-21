@@ -602,14 +602,10 @@ fn run(
     view: &Mutex<View>,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), Message> {
-    // Only the receiver posts events. The controller tests its actual event tap in capture().
-    if config.host.is_some() {
-        platform::check_receiver_access()?;
-    }
-    let size = platform::screen();
+    let host = config.host.is_none();
+    let size = platform::session_screen(host)?;
     let router = Arc::new(Mutex::new(Router::new(size)));
     router.lock().unwrap().set_edges(config.edges.clone());
-    let host = config.host.is_none();
     let (tx, rx) = bounded(1024);
     let mut runtime = Runtime {
         default_side: config.options.default_side,

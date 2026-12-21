@@ -1,0 +1,46 @@
+name: Linux X11
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      XDG_SESSION_TYPE: x11
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth libxkbcommon-x11-0 libgl1-mesa-dri x11-utils
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: Exercise input, display wake and clipboard in an isolated X server
+        run: xvfb-run -a cargo test --locked platform:: -- --ignored --test-threads=1
+      - run: cargo build --locked --release
+      - name: Check the desktop window opens
+        run: |
+          xvfb-run -a bash -ec '
+            target/release/mouse-anywhere &
+            app=$!
+            trap "kill $app" EXIT
+            for i in {1..60}; do
+              kill -0 "$app"
+              if xwininfo -root -tree | grep -q "MouseAnywhere v"; then exit 0; fi
+              sleep 0.25
+            done
+            exit 1
+          '
+      - run: tar -C target/release -czf MouseAnywhere-Linux-x86_64.tar.gz mouse-anywhere
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MouseAnywhere-Linux-x86_64
+          path: MouseAnywhere-Linux-x86_64.tar.gz
+          if-no-files-found: error

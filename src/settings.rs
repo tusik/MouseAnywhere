@@ -47,6 +47,8 @@ impl Default for Preferences {
             .unwrap_or_else(|_| {
                 if cfg!(windows) {
                     "Windows PC".into()
+                } else if cfg!(target_os = "linux") {
+                    "Linux PC".into()
                 } else {
                     "Mac".into()
                 }
@@ -74,6 +76,11 @@ impl Default for Preferences {
 }
 
 pub fn path() -> Result<PathBuf, Message> {
+    #[cfg(target_os = "linux")]
+    let root = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
     #[cfg(windows)]
     let root = env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(target_os = "macos")]

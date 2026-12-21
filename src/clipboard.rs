@@ -1,8 +1,7 @@
 use crate::i18n::Message;
-use crate::{
-    platform::{clipboard_revision, has_file_list},
-    wire::{Id, Key, Link, Packet, CHUNK, MAX_TEXT},
-};
+#[cfg(not(target_os = "linux"))]
+use crate::platform::{clipboard_revision, has_file_list};
+use crate::wire::{Id, Key, Link, Packet, CHUNK, MAX_TEXT};
 use std::{
     collections::{HashSet, VecDeque},
     fs::File,
@@ -23,6 +22,8 @@ pub enum Change {
 
 pub struct Clipboard {
     system: arboard::Clipboard,
+    #[cfg(target_os = "linux")]
+    watch: crate::platform::ClipboardWatch,
     revision: u64,
     // Finder and Explorer consume these paths later, when the user pastes.
     cache: Option<Cache>,
@@ -32,24 +33,52 @@ impl Clipboard {
         let system = arboard::Clipboard::new().ok()?;
         Some(Self {
             system,
+            #[cfg(target_os = "linux")]
+            watch: crate::platform::ClipboardWatch::open().ok()?,
+            #[cfg(target_os = "linux")]
+            revision: 0,
+            #[cfg(not(target_os = "linux"))]
             revision: clipboard_revision(),
             cache: None,
         })
     }
 
+    fn current_revision(&mut self) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            self.watch.revision()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            clipboard_revision()
+        }
+    }
+
     pub fn poll(&mut self, key: &Key, text_enabled: bool, files_enabled: bool) -> Option<Change> {
-        let revision = clipboard_revision();
+        let revision = self.current_revision();
         if revision == self.revision {
             return None;
         }
         // Finder can advertise the same item as a URL, a file and plain text.
         // A local path must never be sent as a fallback for file contents.
-        let change = match (has_file_list(), files_enabled, text_enabled) {
-            (true, true, _) => match self.system.get().file_list() {
-                Ok(paths) if !paths.is_empty() => Change::Files(paths),
-                Err(arboard::Error::ClipboardOccupied) => return None,
-                _ => Change::Other,
-            },
+        #[cfg(not(target_os = "linux"))]
+        let has_files = has_file_list();
+        // X11 exposes file lists as text/uri-list. Reuse the probe result and
+        // only fall back to plain text when this target is absent.
+        #[cfg(target_os = "linux")]
+        let files = self.system.get().file_list();
+        #[cfg(target_os = "linux")]
+        let has_files = !matches!(files, Err(arboard::Error::ContentNotAvailable));
+        let change = match (has_files, files_enabled, text_enabled) {
+            (true, true, _) => {
+                #[cfg(not(target_os = "linux"))]
+                let files = self.system.get().file_list();
+                match files {
+                    Ok(paths) if !paths.is_empty() => Change::Files(paths),
+                    Err(arboard::Error::ClipboardOccupied) => return None,
+                    _ => Change::Other,
+                }
+            }
             (false, _, true) => match self.system.get_text() {
                 Ok(text)
                     if !text.is_empty()
@@ -63,7 +92,7 @@ impl Clipboard {
             },
             _ => Change::Other,
         };
-        if clipboard_revision() != revision {
+        if self.current_revision() != revision {
             return None;
         }
         self.revision = revision;
@@ -74,12 +103,12 @@ impl Clipboard {
         if self.system.set_text(text).is_err() {
             return false;
         }
-        self.revision = clipboard_revision();
+        self.revision = self.current_revision();
         true
     }
 
     fn publish(&mut self, cache: Cache) -> bool {
-        if clipboard_revision() != self.revision {
+        if self.current_revision() != self.revision {
             return false;
         }
         #[cfg(windows)]
@@ -89,7 +118,7 @@ impl Clipboard {
         if self.system.set().file_list(&cache.paths).is_err() {
             return false;
         }
-        self.revision = clipboard_revision();
+        self.revision = self.current_revision();
         self.cache = Some(cache);
         true
     }

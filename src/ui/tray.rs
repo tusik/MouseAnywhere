@@ -1,10 +1,21 @@
 use super::{App, Context, Locale, Message, Page, View, ViewportCommand, CURSOR_POINTS, INK, LIME};
 use crossbeam_channel::Receiver;
-use std::sync::Arc;
-use tray_icon::{
-    menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
-    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-};
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::MenuHandle;
+#[cfg(not(target_os = "linux"))]
+mod native;
+#[cfg(not(target_os = "linux"))]
+use native::MenuHandle;
+
+struct Labels {
+    title: String,
+    show: &'static str,
+    stop: &'static str,
+    quit: &'static str,
+    running: bool,
+}
 
 enum Action {
     Show,
@@ -13,11 +24,7 @@ enum Action {
 }
 
 pub(super) struct Tray {
-    icon: TrayIcon,
-    status: MenuItem,
-    show: MenuItem,
-    stop: MenuItem,
-    quit: MenuItem,
+    menu: MenuHandle,
     labels: Option<(Locale, bool, Option<Message>)>,
     actions: Receiver<Action>,
     hidden: bool,
@@ -26,27 +33,6 @@ pub(super) struct Tray {
 
 impl Tray {
     pub(super) fn new(ctx: &Context) -> Result<Self, Box<dyn std::error::Error>> {
-        let status = MenuItem::new("MouseAnywhere", false, None);
-        let show = MenuItem::with_id("show", "Show MouseAnywhere", true, None);
-        let stop = MenuItem::with_id("stop", "Stop sharing", false, None);
-        let quit = MenuItem::with_id("quit", "Quit MouseAnywhere", true, None);
-        let menu = Menu::with_items(&[
-            &status,
-            &show,
-            &stop,
-            &PredefinedMenuItem::separator(),
-            &quit,
-        ])?;
-        let builder = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(cfg!(target_os = "macos"))
-            .with_tooltip("MouseAnywhere");
-        let icon = Icon::from_rgba(icon_pixels(cfg!(target_os = "macos")), ICON_SIZE, ICON_SIZE)?;
-        #[cfg(target_os = "macos")]
-        let icon = builder.with_icon_templated(icon).build()?;
-        #[cfg(windows)]
-        let icon = builder.with_icon(icon).build()?;
-
         // Native callbacks only wake the event loop. Session and window changes run in update.
         let (tx, actions) = crossbeam_channel::unbounded();
         let ctx = ctx.clone();
@@ -55,33 +41,8 @@ impl Tray {
                 ctx.request_repaint();
             }
         };
-        let menu_send = send.clone();
-        MenuEvent::set_event_handler(Some(Arc::new(move |event| match event.id.as_ref() {
-            "show" => menu_send(Action::Show),
-            "stop" => menu_send(Action::Stop),
-            "quit" => menu_send(Action::Quit),
-            _ => {}
-        })));
-        TrayIconEvent::set_event_handler(Some(move |event| {
-            if cfg!(windows)
-                && matches!(
-                    event,
-                    TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    }
-                )
-            {
-                send(Action::Show);
-            }
-        }));
         Ok(Self {
-            icon,
-            status,
-            show,
-            stop,
-            quit,
+            menu: MenuHandle::new(send)?,
             actions,
             labels: None,
             hidden: false,
@@ -100,18 +61,17 @@ impl Tray {
             None => lang.text("未连接", "Offline").into(),
         };
         let title = format!("MouseAnywhere · {state}");
-        self.status.set_text(&title);
-        let _ = self.icon.set_tooltip(Some(title));
-        self.show
-            .set_text(lang.text("显示窗口", "Show MouseAnywhere"));
-        self.stop.set_text(if host {
-            lang.text("停止共享", "Stop sharing")
-        } else {
-            lang.text("断开连接", "Disconnect")
+        self.menu.update(Labels {
+            title,
+            show: lang.text("显示窗口", "Show MouseAnywhere"),
+            stop: if host {
+                lang.text("停止共享", "Stop sharing")
+            } else {
+                lang.text("断开连接", "Disconnect")
+            },
+            running: status.is_some(),
+            quit: lang.text("退出 MouseAnywhere", "Quit MouseAnywhere"),
         });
-        self.stop.set_enabled(status.is_some());
-        self.quit
-            .set_text(lang.text("退出 MouseAnywhere", "Quit MouseAnywhere"));
     }
 
     fn restore(&mut self, ctx: &Context) {
@@ -125,6 +85,14 @@ impl Tray {
 impl App {
     pub(super) fn handle_tray(&mut self, ctx: &Context) {
         while let Some(tray) = &mut self.tray {
+            #[cfg(target_os = "linux")]
+            if tray.menu.closed() {
+                if tray.hidden {
+                    tray.restore(ctx);
+                }
+                self.tray = None;
+                return;
+            }
             let Ok(action) = tray.actions.try_recv() else {
                 break;
             };

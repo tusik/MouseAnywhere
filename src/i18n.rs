@@ -52,10 +52,19 @@ fn system_locale() -> Locale {
     })
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "linux")]
+fn system_locale() -> Locale {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|s| !s.is_empty())
+        .map_or(Locale::En, |s| locale_from_tag(&s))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn locale_from_tag(tag: &str) -> Locale {
     if tag
-        .split(['-', '_'])
+        .split(['-', '_', '.', '@'])
         .next()
         .is_some_and(|s| s.eq_ignore_ascii_case("zh"))
     {
@@ -132,6 +141,12 @@ pub enum Message {
     CopyRejected,
     #[cfg(windows)]
     WindowsAccess,
+    #[cfg(target_os = "linux")]
+    Wayland,
+    #[cfg(target_os = "linux")]
+    X11Access,
+    #[cfg(target_os = "linux")]
+    XTestUnavailable,
     #[cfg(target_os = "macos")]
     MacAccess,
     #[cfg(target_os = "macos")]
@@ -298,6 +313,21 @@ impl Message {
             Self::CopyRejected => lang.text(
                 "对端未接收，请重新复制文件",
                 "Files weren’t received. Copy them again.",
+            ),
+            #[cfg(target_os = "linux")]
+            Self::Wayland => lang.text(
+                "当前为 Wayland 会话。请注销并选择 X11（Xorg）桌面后重试。",
+                "Wayland input is not supported yet. Sign out and choose an X11 (Xorg) session.",
+            ),
+            #[cfg(target_os = "linux")]
+            Self::X11Access => lang.text(
+                "无法访问 X11 键鼠，请在本机 X11 桌面中重试。",
+                "Cannot access X11 input. Try again from the local X11 desktop.",
+            ),
+            #[cfg(target_os = "linux")]
+            Self::XTestUnavailable => lang.text(
+                "接收键鼠需要 X11 服务器支持 XTEST 扩展。",
+                "Receiving input requires the XTEST extension on your X11 server.",
             ),
             #[cfg(windows)]
             Self::WindowsAccess => lang.text(

@@ -394,6 +394,14 @@ impl Router {
     pub fn remote(&self) -> bool {
         self.active != LOCAL
     }
+    #[cfg(target_os = "linux")]
+    pub fn has_peers(&self) -> bool {
+        self.devices.len() > 1
+    }
+    #[cfg(target_os = "linux")]
+    pub fn release_hotkeys(&mut self) {
+        self.hot.clear();
+    }
     fn index(&self) -> usize {
         self.devices
             .iter()

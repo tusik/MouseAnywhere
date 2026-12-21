@@ -37,10 +37,12 @@ pub enum Platform {
     Mac,
 }
 
-pub const LOCAL_PLATFORM: Platform = if cfg!(windows) {
-    Platform::Windows
-} else {
+// v0.2.x peers use this field solely for Ctrl/Command mapping. Linux uses
+// Windows-style modifiers. A new enum variant would break older decoders.
+pub const LOCAL_PLATFORM: Platform = if cfg!(target_os = "macos") {
     Platform::Mac
+} else {
+    Platform::Windows
 };
 
 // Display IDs are scoped to the host's current session. Do not send saved
