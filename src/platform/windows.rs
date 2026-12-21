@@ -15,9 +15,22 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{LPARAM, LRESULT, POINT, WPARAM},
-    System::LibraryLoader::GetModuleHandleW,
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        Power::{SetThreadExecutionState, ES_DISPLAY_REQUIRED},
+    },
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
+
+#[derive(Default)]
+pub(super) struct DisplayWake;
+
+impl DisplayWake {
+    pub(super) fn wake(&mut self) -> bool {
+        // Without ES_CONTINUOUS this only resets the display idle timer once.
+        unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED) != 0 }
+    }
+}
 
 pub fn screen() -> Screen {
     unsafe {

@@ -28,6 +28,41 @@ struct Rect {
 }
 type Callback = unsafe extern "C" fn(Ref, u32, Ref, Ref) -> Ref;
 
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    fn IOPMAssertionDeclareUserActivity(
+        name: *const objc2_foundation::NSString,
+        user_type: u32,
+        assertion_id: *mut u32,
+    ) -> i32;
+    fn IOPMAssertionRelease(assertion_id: u32) -> i32;
+}
+
+#[derive(Default)]
+pub(super) struct DisplayWake {
+    assertion: u32,
+}
+
+impl DisplayWake {
+    pub(super) fn wake(&mut self) -> bool {
+        // The user is at the physical display. IOKit times out the activity using
+        // the display sleep setting and expects the last ID on subsequent calls.
+        const USER_ACTIVE_LOCAL: u32 = 0;
+        let name = objc2_foundation::ns_string!("MouseAnywhere pointer entered display");
+        unsafe {
+            IOPMAssertionDeclareUserActivity(name, USER_ACTIVE_LOCAL, &mut self.assertion) == 0
+        }
+    }
+}
+
+impl Drop for DisplayWake {
+    fn drop(&mut self) {
+        if self.assertion != 0 {
+            unsafe { IOPMAssertionRelease(self.assertion) };
+        }
+    }
+}
+
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn CGPreflightPostEventAccess() -> bool;

@@ -12,6 +12,7 @@ pub use mac::*;
 #[derive(Default)]
 pub struct Injector {
     focused: bool,
+    display: DisplayWake,
     held: HashSet<u16>,
     buttons: HashSet<u8>,
     pos: (i32, i32),
@@ -26,10 +27,18 @@ impl Injector {
         };
         matches!(p, Packet::Key(0x56, true)) && modifiers.iter().any(|k| self.held.contains(k))
     }
+    // Only a transition into this receiver should reset its display idle timer.
+    fn set_focus(&mut self, active: bool) -> bool {
+        let entering = active && !self.focused;
+        self.release();
+        self.focused = active;
+        entering
+    }
     pub fn apply(&mut self, p: Packet, size: Screen) {
         if let Packet::Focus(active) = p {
-            self.release();
-            self.focused = active;
+            if self.set_focus(active) && !self.display.wake() {
+                eprintln!("MouseAnywhere: display wake request failed");
+            }
             return;
         }
         if !self.focused {
@@ -73,5 +82,30 @@ impl Injector {
 impl Drop for Injector {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_only_on_entry_and_reentry() {
+        let mut injector = Injector::default();
+        assert!(!injector.set_focus(false));
+        assert!(injector.set_focus(true));
+        assert!(!injector.set_focus(true));
+        assert!(!injector.set_focus(false));
+        assert!(injector.set_focus(true));
+        injector.release();
+        assert!(injector.set_focus(true));
+    }
+
+    #[test]
+    #[ignore = "requests display wake on the current desktop"]
+    fn system_accepts_display_wake() {
+        let mut injector = Injector::default();
+        assert!(injector.display.wake());
+        assert!(injector.display.wake());
     }
 }
