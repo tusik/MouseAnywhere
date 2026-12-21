@@ -603,7 +603,18 @@ fn run(
     stop: &Arc<AtomicBool>,
 ) -> Result<(), Message> {
     let host = config.host.is_none();
-    let size = platform::session_screen(host)?;
+    #[cfg(target_os = "linux")]
+    let (injector, size) = if platform::is_wayland() {
+        view.lock().unwrap().status = Message::WaylandPrompt;
+        let (backend, size) = platform::Wayland::open(host, stop)?;
+        let mut injector = Injector::default();
+        injector.wayland = Some(Box::new(backend));
+        (injector, size)
+    } else {
+        (Injector::default(), platform::session_screen(host)?)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (injector, size) = (Injector::default(), platform::session_screen(host)?);
     let router = Arc::new(Mutex::new(Router::new(size)));
     router.lock().unwrap().set_edges(config.edges.clone());
     let (tx, rx) = bounded(1024);
@@ -612,7 +623,7 @@ fn run(
         peers: HashMap::new(),
         positions: config.positions.clone(),
         router: router.clone(),
-        injector: Injector::default(),
+        injector,
         size,
         host,
         clip: None,
@@ -639,19 +650,29 @@ fn run(
         socket
             .set_nonblocking(true)
             .map_err(|e| Message::ListenFailed(PORT, e.to_string()))?;
-        let stop = stop.clone();
-        let errors = tx.clone();
-        thread::spawn(move || {
-            if let Err(msg) = platform::capture(router, stop) {
-                let _ = errors.send(Event::Failed(msg));
-            }
-        });
+        #[cfg(target_os = "linux")]
+        let use_capture_thread = runtime.injector.wayland.is_none();
+        #[cfg(not(target_os = "linux"))]
+        let use_capture_thread = true;
+        if use_capture_thread {
+            let stop = stop.clone();
+            let errors = tx.clone();
+            thread::spawn(move || {
+                if let Err(msg) = platform::capture(router, stop) {
+                    let _ = errors.send(Event::Failed(msg));
+                }
+            });
+        }
         Some(socket)
     };
     let sessions = Arc::new(AtomicUsize::new(0));
     let mut last_clip = Instant::now();
     let mut last_view = Instant::now() - Duration::from_secs(1);
     while !stop.load(Ordering::Acquire) {
+        #[cfg(target_os = "linux")]
+        if let Some(w) = &mut runtime.injector.wayland {
+            w.pump(&runtime.router)?;
+        }
         if let Some(socket) = &listener {
             accept(socket, &config, size, &tx, &sessions, &auth);
         }

@@ -178,7 +178,7 @@ pub struct EdgeRange {
 impl EdgeRange {
     pub const FULL: Self = Self { start: 0, end: 100 };
 
-    fn pixels(self, span: i32) -> std::ops::RangeInclusive<i32> {
+    pub(crate) fn pixels(self, span: i32) -> std::ops::RangeInclusive<i32> {
         let pixel = |percent: u8| (span * i32::from(percent) + 50) / 100;
         pixel(self.start)..=pixel(self.end)
     }

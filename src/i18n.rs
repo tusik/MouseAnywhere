@@ -142,7 +142,13 @@ pub enum Message {
     #[cfg(windows)]
     WindowsAccess,
     #[cfg(target_os = "linux")]
-    Wayland,
+    WaylandPrompt,
+    #[cfg(target_os = "linux")]
+    WaylandDenied,
+    #[cfg(target_os = "linux")]
+    WaylandUnavailable(bool),
+    #[cfg(target_os = "linux")]
+    WaylandClosed,
     #[cfg(target_os = "linux")]
     X11Access,
     #[cfg(target_os = "linux")]
@@ -315,10 +321,15 @@ impl Message {
                 "Files weren’t received. Copy them again.",
             ),
             #[cfg(target_os = "linux")]
-            Self::Wayland => lang.text(
-                "当前为 Wayland 会话。请注销并选择 X11（Xorg）桌面后重试。",
-                "Wayland input is not supported yet. Sign out and choose an X11 (Xorg) session.",
-            ),
+            Self::WaylandPrompt => lang.text("请在系统弹窗中允许键盘和鼠标访问", "Allow keyboard and pointer access in the desktop prompt"),
+            #[cfg(target_os="linux")]
+            Self::WaylandDenied => lang.text("未获键鼠授权，请重新启动会话并允许访问。","Keyboard or pointer access denied. Restart sharing to grant access."),
+            #[cfg(target_os="linux")]
+            Self::WaylandUnavailable(true) => lang.text("Wayland 主控需要 InputCapture 和 EIS，请检查桌面门户或改用 X11。","Wayland hosting needs InputCapture and EIS. Check your desktop portal or use X11."),
+            #[cfg(target_os="linux")]
+            Self::WaylandUnavailable(false) => lang.text("Wayland 接收需要 RemoteDesktop 和 EIS 绝对定位，请检查桌面门户或改用 X11。","Wayland needs RemoteDesktop and EIS absolute input. Check your desktop portal or use X11."),
+            #[cfg(target_os="linux")]
+            Self::WaylandClosed => lang.text("Wayland 键鼠会话已关闭或屏幕发生变化，请重新连接。","Wayland input ended or displays changed. Reconnect to continue."),
             #[cfg(target_os = "linux")]
             Self::X11Access => lang.text(
                 "无法访问 X11 键鼠，请在本机 X11 桌面中重试。",

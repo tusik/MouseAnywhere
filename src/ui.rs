@@ -1389,6 +1389,13 @@ impl App {
     fn switching(&mut self, ui: &mut Ui) {
         let lang = self.locale;
         let mut changed = false;
+        #[cfg(target_os = "linux")]
+        if crate::platform::is_wayland() {
+            note(ui, lang.text(
+                "Wayland 主控需从屏幕边缘穿屏。切到远端后可用快捷键，F10 随时返回。",
+                "On Wayland, cross an edge first. Shortcuts work while remote. F10 returns home.",
+            ));
+        }
         changed |= toggle(
             ui,
             &mut self.prefs.options.edge,

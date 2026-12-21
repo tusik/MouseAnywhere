@@ -1,6 +1,15 @@
 # Linux 桌面试用
 
-首版面向 **X11（Xorg）**。在桌面终端运行 `echo "$XDG_SESSION_TYPE"` 查看当前会话。如果结果是 `wayland`，请先保存工作，注销并在登录界面选择 Xorg 会话。Wayland 下可以打开界面，启动主控或接收时会提示切换会话。仅设置 `DISPLAY` 或使用 XWayland 无法控制整个桌面。
+在桌面终端运行 `echo "$XDG_SESSION_TYPE"` 查看当前会话。MouseAnywhere 自动选择 **X11（Xorg）** 或 **Wayland**。两种桌面都可以与 Windows、macOS 或其他 Linux 电脑配对。
+
+## 在 Wayland 桌面上使用
+
+请从桌面以普通用户身份运行应用。启动共享或连接时，系统会弹出授权窗口，请允许键盘和鼠标访问。每次连接都会重新请求权限，无需以 root 运行或手动开放输入设备。
+
+- **主控机**需要桌面实现 [InputCapture](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.InputCapture.html) 和 EIS。开启「屏幕边缘切换」，连接接收机后把鼠标移到对应外边缘。在本机时 F8、F9 仍由桌面处理。穿屏后可用 F8、F9 切换，按 F10 回到本机。
+- **接收机**需要 [RemoteDesktop](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html) 和支持绝对定位的 EIS 设备。应用只请求键鼠控制权限，不采集屏幕内容。是否自动亮屏取决于桌面电源管理。
+- **停止共享**会结束授权会话。撤销权限、显示器布局变化或输入设备断开后，请重新连接。若没有弹窗，请检查桌面是否已提供 `xdg-desktop-portal` 和匹配的桌面后端。不支持所需接口时可注销并选择 Xorg 会话。
+- 剪贴板继续使用 X11 接口。Wayland 下需要 XWayland 和桌面剪贴板桥接，纯 Wayland 环境仍能使用键鼠共享。
 
 ## 启动
 
@@ -12,7 +21,7 @@ cargo build --release --locked
 ./target/release/mouse-anywhere
 ```
 
-也可以在 GitHub Actions 的 **Linux X11** 成功构建中下载 `MouseAnywhere-Linux-x86_64`，解开 ZIP 后用 `tar -xzf MouseAnywhere-Linux-x86_64.tar.gz` 解包，再运行 `./mouse-anywhere`。
+也可以在 GitHub Actions 的 **Linux X11 and Wayland** 成功构建中下载 `MouseAnywhere-Linux-x86_64`，解开 ZIP 后用 `tar -xzf MouseAnywhere-Linux-x86_64.tar.gz` 解包，再运行 `./mouse-anywhere`。
 
 ## 连接和检查
 
@@ -21,15 +30,18 @@ cargo build --release --locked
 3. 在两端按需开启剪贴板同步。Linux 监听复制到剪贴板的内容，鼠标选中文字不会触发同步。文件同步依赖文件管理器提供标准的 `text/uri-list` 格式。
 4. 支持 StatusNotifierItem 的桌面可以关闭窗口后从托盘恢复。没有可用托盘时，关闭窗口将退出应用。
 
-接收端需要 XTEST，剪贴板监听需要 XFIXES。穿屏时应用会请求亮屏，电脑必须保持唤醒和连接。当前将一个 X11 根窗口视为一块屏幕，调整分辨率或键盘布局后请重新启动共享。特殊键、非美式键盘和不同桌面环境仍需实机验证。
+X11 接收端需要 XTEST，剪贴板监听需要 XFIXES。穿屏时应用会请求亮屏，电脑必须保持唤醒和连接。每台电脑按一个逻辑桌面计算穿屏边缘，调整分辨率或键盘布局后请重新启动共享。特殊键、非美式键盘和不同桌面环境仍需实机验证。
 
 设置保存在 `$XDG_CONFIG_HOME/MouseAnywhere/settings.json`，默认路径为 `~/.config/MouseAnywhere/settings.json`。请勿分享配置目录中的配对数据和密钥文件。
 
 ## 在隔离桌面验证
 
-安装 `xvfb` 和 `xauth` 后运行以下命令。第二条命令会在虚拟显示器上移动鼠标、模拟按键并写入剪贴板，请保留 `xvfb-run`。
+安装 `xvfb` 和 `xauth` 后运行以下命令。Xvfb 命令会在虚拟显示器上移动鼠标、模拟按键并写入剪贴板，请保留 `xvfb-run`。
 
 ```sh
 cargo test --locked
-XDG_SESSION_TYPE=x11 xvfb-run -a cargo test --locked platform:: -- --ignored --test-threads=1
+XDG_SESSION_TYPE=x11 xvfb-run -a cargo test --locked platform:: -- --ignored --test-threads=1 --skip private_bus
+for role in host receiver; do
+    dbus-run-session -- env MOUSEANYWHERE_PRIVATE_TEST_BUS=1 cargo test --locked "private_bus_$role" -- --ignored
+done
 ```

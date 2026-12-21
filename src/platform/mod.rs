@@ -23,6 +23,8 @@ pub fn session_screen(host: bool) -> Result<Screen, crate::i18n::Message> {
 
 #[derive(Default)]
 pub struct Injector {
+    #[cfg(target_os = "linux")]
+    pub(crate) wayland: Option<Box<Wayland>>,
     focused: bool,
     display: DisplayWake,
     held: HashSet<u16>,
@@ -48,7 +50,13 @@ impl Injector {
     }
     pub fn apply(&mut self, p: Packet, size: Screen) {
         if let Packet::Focus(active) = p {
-            if self.set_focus(active) && !self.display.wake() {
+            let entering = self.set_focus(active);
+            #[cfg(target_os = "linux")]
+            if let Some(w) = &mut self.wayland {
+                w.send(Packet::Focus(active));
+                return;
+            }
+            if entering && !self.display.wake() {
                 eprintln!("MouseAnywhere: display wake request failed");
             }
             return;
@@ -63,7 +71,7 @@ impl Injector {
                 } else if !self.held.remove(&k) {
                     return;
                 }
-                key(k, down, &self.held);
+                self.emit(Packet::Key(k, down));
             }
             Packet::Button(b, down) if b < 3 => {
                 if down {
@@ -71,23 +79,40 @@ impl Injector {
                 } else if !self.buttons.remove(&b) {
                     return;
                 }
-                button(b, down, self.pos);
+                self.emit(Packet::Button(b, down));
             }
-            Packet::Wheel(x, y) => wheel(x.clamp(-12000, 12000), y.clamp(-12000, 12000)),
+            Packet::Wheel(x, y) => self.emit(Packet::Wheel(
+                x.clamp(-12000, 12000),
+                y.clamp(-12000, 12000),
+            )),
             Packet::Move(x, y) => {
                 self.pos = (x.clamp(0, size.w - 1), y.clamp(0, size.h - 1));
-                move_to(self.pos, &self.buttons);
+                self.emit(Packet::Move(self.pos.0, self.pos.1));
             }
             _ => (),
+        }
+    }
+    fn emit(&mut self, p: Packet) {
+        #[cfg(target_os = "linux")]
+        if let Some(w) = &mut self.wayland {
+            w.send(p);
+            return;
+        }
+        match p {
+            Packet::Key(k, down) => key(k, down, &self.held),
+            Packet::Button(b, down) => button(b, down, self.pos),
+            Packet::Wheel(x, y) => wheel(x, y),
+            Packet::Move(x, y) => move_to((x, y), &self.buttons),
+            _ => unreachable!(),
         }
     }
     pub fn release(&mut self) {
         self.focused = false;
         for k in std::mem::take(&mut self.held) {
-            key(k, false, &self.held);
+            self.emit(Packet::Key(k, false));
         }
-        for b in self.buttons.drain() {
-            button(b, false, self.pos);
+        for b in std::mem::take(&mut self.buttons) {
+            self.emit(Packet::Button(b, false));
         }
     }
 }

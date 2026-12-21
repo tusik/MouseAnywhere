@@ -1,4 +1,4 @@
-name: Linux X11
+name: Linux X11 and Wayland
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
@@ -15,7 +15,7 @@ jobs:
           persist-credentials: false
       - run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth libxkbcommon-x11-0 libgl1-mesa-dri x11-utils
+          sudo apt-get install -y xvfb xauth libxkbcommon-x11-0 libgl1-mesa-dri x11-utils dbus-daemon weston
           rustup update stable --no-self-update
           rustup default stable
           rustup component add clippy rustfmt
@@ -24,7 +24,17 @@ jobs:
       - run: cargo test --locked
       - name: Exercise input, display wake and clipboard in an isolated X server
         run: |
-          xvfb-run -a cargo test --locked platform:: -- --ignored --test-threads=1
+          xvfb-run -a cargo test --locked platform:: -- --ignored --test-threads=1 --skip private_bus
+      - name: Exercise both Wayland roles with a private portal and EI sockets
+        run: |
+          set -o pipefail
+          for role in host receiver; do
+            timeout 45s dbus-run-session -- env MOUSEANYWHERE_PRIVATE_TEST_BUS=1 \
+              cargo test --locked "private_bus_$role" -- --ignored --nocapture 2>&1 | tee target/portal-test.log || {
+                tail -40 target/portal-test.log | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+                exit 1
+              }
+          done
       - run: cargo build --locked --release
       - name: Check the desktop window opens
         run: |
@@ -39,6 +49,27 @@ jobs:
             done
             exit 1
           '
+      - name: Check a native Wayland window opens without XWayland
+        run: |
+          export XDG_RUNTIME_DIR=$(mktemp -d) XDG_SESSION_TYPE=wayland
+          unset DISPLAY
+          weston --backend=headless-backend.so --socket=wayland-test --idle-time=0 &
+          compositor=$!
+          trap 'kill "$compositor"' EXIT
+          for i in {1..60}; do
+            if test -S "$XDG_RUNTIME_DIR/wayland-test"; then break; fi
+            sleep 0.25
+          done
+          export WAYLAND_DISPLAY=wayland-test LIBGL_ALWAYS_SOFTWARE=1
+          WAYLAND_DEBUG=client target/release/mouse-anywhere 2>target/wayland.log &
+          app=$!
+          trap 'kill "$app" "$compositor"' EXIT
+          for i in {1..60}; do
+            kill -0 "$app"
+            if grep -q 'set_title("MouseAnywhere' target/wayland.log && grep -q 'wl_surface.*attach(wl_buffer' target/wayland.log; then exit 0; fi
+            sleep 0.25
+          done
+          exit 1
       - run: tar -C target/release -czf MouseAnywhere-Linux-x86_64.tar.gz mouse-anywhere
       - uses: actions/upload-artifact@v4
         with:

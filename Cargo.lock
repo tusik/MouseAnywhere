@@ -2019,8 +2019,10 @@ name = "mouse-anywhere"
 version = "0.2.1"
 dependencies = [
  "arboard",
+ "async-io",
  "crossbeam-channel",
  "eframe",
+ "futures-lite",
  "hex",
  "ksni",
  "local-ip-address",
@@ -2030,7 +2032,9 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "postcard",
  "rand 0.8.8",
+ "reis",
  "rfd",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2",
@@ -2041,6 +2045,7 @@ dependencies = [
  "winresource",
  "x11rb",
  "xkeysym",
+ "zbus",
 ]
 
 [[package]]
@@ -2884,6 +2889,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "reis"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b967ec6489a42067a20724f11987bb96178ea796873cbe1afd25fb93ee6f85f"
+dependencies = [
+ "async-io",
+ "enumflags2",
+ "futures-util",
+ "log",
+ "rustix 1.1.6",
 ]
 
 [[package]]

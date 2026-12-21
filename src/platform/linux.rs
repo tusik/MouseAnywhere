@@ -1,8 +1,10 @@
 mod host;
 mod keys;
+mod wayland;
 use crate::{i18n::Message, wire::Screen};
 use keys::Keys;
 use std::{cell::OnceCell, collections::HashSet};
+pub(crate) use wayland::Wayland;
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -72,14 +74,14 @@ thread_local! {
     static RECEIVER: OnceCell<Desktop> = const { OnceCell::new() };
 }
 
-pub fn session_screen(host: bool) -> Result<Screen, Message> {
+pub fn is_wayland() -> bool {
     let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
-    if session.eq_ignore_ascii_case("wayland")
+    session.eq_ignore_ascii_case("wayland")
         || (!session.eq_ignore_ascii_case("x11")
             && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty()))
-    {
-        return Err(Message::Wayland);
-    }
+}
+
+pub fn session_screen(host: bool) -> Result<Screen, Message> {
     let desktop = Desktop::open().map_err(|_| Message::X11Access)?;
     let size = desktop.size;
     if !host {
