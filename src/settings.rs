@@ -25,6 +25,7 @@ pub struct Preferences {
     pub discoverable: bool,
     pub pairs: Vec<crate::wire::pairing::Record>,
     pub language: Language,
+    pub close_to_tray: bool,
     pub host: bool,
     pub name: String,
     pub ip: String,
@@ -55,6 +56,7 @@ impl Default for Preferences {
             discoverable: true,
             pairs: Vec::new(),
             language: Language::System,
+            close_to_tray: true,
             host: true,
             name: name.chars().take(24).collect(),
             ip: String::new(),
@@ -197,6 +199,7 @@ mod tests {
         let mut prefs = Preferences::load(&path).unwrap();
         prefs.save(&path).unwrap();
         prefs.language = Language::English;
+        prefs.close_to_tray = false;
         prefs.host = false;
         prefs.name = "工作电脑".into();
         prefs.ip = "192.168.1.11".into();
@@ -252,6 +255,7 @@ mod tests {
         .unwrap();
         let prefs = Preferences::load(&path).unwrap();
         assert_eq!(prefs.language, Language::System);
+        assert!(prefs.close_to_tray);
         assert!(prefs.options == Options::default());
         assert_eq!(prefs.positions.len(), 1);
         assert_eq!(prefs.positions["a"], (1, 0));

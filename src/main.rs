@@ -17,8 +17,12 @@ fn version_label() -> String {
 }
 
 fn main() -> eframe::Result<()> {
+    // eframe otherwise replaces the Dock and taskbar icon with its own at startup.
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/MouseAnywhere.png"))
+        .expect("invalid bundled MouseAnywhere icon");
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
+            .with_icon(icon)
             .with_title(format!("MouseAnywhere {}", version_label()))
             .with_inner_size([958.0, 406.0])
             .with_min_inner_size([856.0, 380.0]),

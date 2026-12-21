@@ -21,6 +21,7 @@ mod pairing;
 #[cfg(target_os = "macos")]
 mod permissions;
 mod theme;
+mod tray;
 use theme::*;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -67,6 +68,7 @@ enum ManualMode {
 }
 
 pub struct App {
+    tray: Option<tray::Tray>,
     prefs: Preferences,
     locale: Locale,
     saved: Option<Preferences>,
@@ -237,17 +239,17 @@ fn toggle(ui: &mut Ui, checked: &mut bool, label: &str, detail: &str) -> bool {
     );
     response.clicked()
 }
+const CURSOR_POINTS: [(f32, f32); 7] = [
+    (0., 0.),
+    (4., 19.),
+    (8., 13.),
+    (14., 20.),
+    (17., 17.),
+    (11., 10.),
+    (18., 8.),
+];
 fn cursor(p: &Painter, at: Pos2, scale: f32, color: Color32) {
-    let pts = [
-        (0., 0.),
-        (4., 19.),
-        (8., 13.),
-        (14., 20.),
-        (17., 17.),
-        (11., 10.),
-        (18., 8.),
-    ];
-    let points: Vec<_> = pts.iter().map(|&(x, y)| at + vec2(x, y) * scale).collect();
+    let points = CURSOR_POINTS.map(|(x, y)| at + vec2(x, y) * scale);
     for tri in [[0, 1, 2], [0, 2, 5], [0, 5, 6], [2, 3, 4], [2, 4, 5]] {
         p.add(Shape::convex_polygon(
             tri.map(|i| points[i]).to_vec(),
@@ -374,6 +376,9 @@ impl App {
         }
         let store = KeyStore::new(path.as_deref());
         let mut app = Self {
+            tray: tray::Tray::new(&cc.egui_ctx)
+                .map_err(|err| eprintln!("Tray: {err}"))
+                .ok(),
             path,
             save_error,
             positions: std::sync::Arc::new(std::sync::Mutex::new(prefs.positions.clone())),
@@ -424,6 +429,12 @@ impl App {
             }
             Err(e) => self.save_error = Some(Message::SettingsWrite(e.to_string())),
         }
+    }
+    fn stop(&mut self) {
+        self.session = None;
+        self.save_settings();
+        self.show_key = false;
+        self.error = Message::Empty;
     }
     fn launch(&mut self, method: Method) {
         self.show_key = false;
@@ -1173,10 +1184,7 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.session = None;
-                    self.save_settings();
-                    self.show_key = false;
-                    self.error = Message::Empty;
+                    self.stop();
                 }
             } else if self.prefs.host {
                 if primary_action(ui, lang.text("开始共享", "Start sharing")) {
@@ -1270,6 +1278,36 @@ impl App {
                 ui.ctx().request_repaint();
             }
         });
+        divider(ui);
+        if self.tray.is_some() {
+            toggle(
+                ui,
+                &mut self.prefs.close_to_tray,
+                lang.text(
+                    "关闭窗口后在后台运行",
+                    "Keep running when the window closes",
+                ),
+                if cfg!(target_os = "macos") {
+                    lang.text(
+                        "保留当前连接。点击菜单栏的鼠标图标可重新打开窗口或退出。",
+                        "Keep connections active. Use the menu bar pointer icon to reopen or quit.",
+                    )
+                } else {
+                    lang.text(
+                        "保留当前连接。右键点击系统托盘的鼠标图标可重新打开窗口或退出。",
+                        "Keep connections active. Right-click the tray icon to reopen or quit.",
+                    )
+                },
+            );
+        } else {
+            note(
+                ui,
+                lang.text(
+                    "托盘图标不可用，关闭窗口将退出应用。",
+                    "Tray unavailable. Closing the window will quit the app.",
+                ),
+            );
+        }
         divider(ui);
         title(ui, lang.text("手动配对密钥", "Manual pairing key"));
         note(ui, lang.text(
@@ -1580,6 +1618,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.handle_tray(ctx);
         let refocused = ctx.input(|i| i.events.contains(&Event::WindowFocused(true)));
         if self.prefs.language == Language::System && refocused {
             self.locale = Language::System.resolve();
@@ -1599,6 +1638,11 @@ impl eframe::App for App {
                         .insert(peer.identity.clone(), peer.name.clone());
                 }
             }
+        }
+        if self.background(ctx, running, &view) {
+            self.save_settings();
+            ctx.request_repaint_after(Duration::from_millis(500));
+            return;
         }
         if self.page != Page::Home
             && self.hub.prompt().is_none()
