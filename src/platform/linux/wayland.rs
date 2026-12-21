@@ -40,6 +40,7 @@ enum Role {
 
 pub(crate) struct Wayland {
     portal: Portal,
+    context: ei::Context,
     conn: Connection,
     events: EiConvertEventStream,
     role: Role,
@@ -103,6 +104,7 @@ impl Wayland {
         };
         let mut state = Self {
             portal,
+            context,
             conn,
             events,
             role,
@@ -177,6 +179,10 @@ impl Wayland {
                 c.signal(&self.portal, signal.ok_or("portal closed")?, router)?;
             }
         }
+        // The session loop polls at a fixed interval and does not await the
+        // event stream between ticks. Drain its nonblocking socket explicitly
+        // so that subsequent input and EOF cannot wait on a discarded waker.
+        self.context.read()?;
         for _ in 0..256 {
             let Some(event) = future::poll_once(self.events.next()).await else {
                 break;
