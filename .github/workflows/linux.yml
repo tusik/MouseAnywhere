@@ -23,7 +23,8 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - name: Exercise input, display wake and clipboard in an isolated X server
-        run: xvfb-run -a cargo test --locked platform:: -- --ignored --test-threads=1
+        run: |
+          xvfb-run -a cargo test --locked platform:: -- --ignored --test-threads=1
       - run: cargo build --locked --release
       - name: Check the desktop window opens
         run: |
