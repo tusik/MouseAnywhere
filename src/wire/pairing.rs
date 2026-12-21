@@ -67,7 +67,6 @@ pub struct Prompt {
 
 #[derive(Default)]
 struct State {
-    enabled: bool,
     last: Option<Instant>,
     prompt: Option<Prompt>,
     peers: HashMap<DeviceId, Trusted>,
@@ -80,10 +79,9 @@ struct State {
 pub struct Hub(Arc<Mutex<State>>);
 
 impl Hub {
-    pub fn load(store: &KeyStore, records: &[Record], enabled: bool) -> Self {
+    pub fn load(store: &KeyStore, records: &[Record]) -> Self {
         let mut state = State {
             store: store.clone(),
-            enabled,
             ..State::default()
         };
         for record in records {
@@ -131,11 +129,6 @@ impl Hub {
             .peers
             .get(&ticket)
             .is_some_and(|p| p.key.is_some())
-    }
-
-    pub fn enable(&self, enabled: bool) {
-        let mut state = self.0.lock().unwrap();
-        state.enabled = enabled;
     }
 
     pub fn online(&self, ticket: DeviceId) -> bool {
@@ -370,8 +363,7 @@ impl Auth {
     ) -> Result<(Record, Key)> {
         if self.host {
             let mut state = self.hub.0.lock().unwrap();
-            if !state.enabled
-                || state.prompt.is_some()
+            if state.prompt.is_some()
                 || state
                     .last
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
@@ -403,7 +395,6 @@ impl Auth {
         {
             let mut state = self.hub.0.lock().unwrap();
             if state.prompt.is_some()
-                || (self.host && !state.enabled)
                 || self.stop.load(Ordering::Acquire)
                 || state.peers.values().any(|p| {
                     p.key.is_some() && p.record.local_host == self.host && p.record.device == device
@@ -426,10 +417,7 @@ impl Auth {
         };
         let accepted = || -> Result<bool> {
             let state = self.hub.0.lock().unwrap();
-            if (self.host && !state.enabled)
-                || Instant::now() >= deadline
-                || self.stop.load(Ordering::Acquire)
-            {
+            if Instant::now() >= deadline || self.stop.load(Ordering::Acquire) {
                 return Err("pairing expired".into());
             }
             Ok(state
@@ -554,8 +542,9 @@ mod tests {
             let (tx, events) = bounded(16);
             let auth = Auth {
                 host,
-                manual: [0; 32],
-                method,
+                // A receiver requesting approval doesn't need the host's manual key.
+                manual: if host { [1; 32] } else { [0; 32] },
+                method: if host { Method::Manual } else { method },
                 hub: hub.clone(),
                 stop: Default::default(),
             };
@@ -603,7 +592,7 @@ mod tests {
 
     #[test]
     fn invalid_opening_never_prompts_or_registers_peer() {
-        let hub = Hub::load(&KeyStore::default(), &[], true);
+        let hub = Hub::default();
         let auth = Auth {
             host: true,
             manual: [0; 32],
@@ -652,7 +641,7 @@ mod tests {
             host: true,
             manual: [0; 32],
             method: Method::Manual,
-            hub: Hub::load(&KeyStore::default(), &[], true),
+            hub: Hub::default(),
             stop: Default::default(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -665,12 +654,38 @@ mod tests {
     }
 
     #[test]
+    fn direct_ip_request_without_discovery_or_shared_key_waits_for_host_approval() {
+        let a = Hub::default();
+        let b = Hub::default();
+        let (host, client) = session(&a, &b, Method::Pair(None), 2);
+        let request = wait_for_prompt(&a);
+        let verification = wait_for_prompt(&b);
+        assert_eq!(request.name, "Client");
+        assert_eq!(request.ip, std::net::Ipv4Addr::LOCALHOST);
+        assert_eq!(request.code, verification.code);
+        b.decide(&verification, true);
+        assert!(client
+            .events
+            .recv_timeout(Duration::from_millis(350))
+            .is_err());
+        assert!(host.events.is_empty());
+        a.decide(&request, true);
+        joined(&host);
+        joined(&client);
+        assert!(a.prompt().is_none() && b.prompt().is_none());
+        let mut records = Vec::new();
+        a.sync(&mut records);
+        a.disconnect(records[0].ticket, false);
+        assert!(host.task.join().unwrap() && client.task.join().unwrap());
+    }
+
+    #[test]
     fn approvals_resume_and_revocation() {
         let dir = tempfile::tempdir().unwrap();
         let server = KeyStore::new(Some(&dir.path().join("server/settings.json")));
         let client_store = KeyStore::new(Some(&dir.path().join("client/settings.json")));
-        let a = Hub::load(&server, &[], true);
-        let b = Hub::load(&client_store, &[], false);
+        let a = Hub::load(&server, &[]);
+        let b = Hub::load(&client_store, &[]);
         let (host, client) = session(&a, &b, Method::Pair(Some([1; 16])), 2);
         let pa = wait_for_prompt(&a);
         let pb = wait_for_prompt(&b);
@@ -701,8 +716,8 @@ mod tests {
         assert!(host.task.join().unwrap() && client.task.join().unwrap());
         let mut client_records = Vec::new();
         assert!(!b.sync(&mut client_records));
-        let a = Hub::load(&server, &records, false);
-        let b = Hub::load(&client_store, &client_records, false);
+        let a = Hub::load(&server, &records);
+        let b = Hub::load(&client_store, &client_records);
         let (host, client) = session(&a, &b, Method::Resume(ticket), 2);
         joined(&host);
         joined(&client);
@@ -732,7 +747,7 @@ mod tests {
             ip: "127.0.0.1".parse().unwrap(),
             local_host: true,
         };
-        let a = Hub::load(&store, std::slice::from_ref(&old), true);
+        let a = Hub::load(&store, std::slice::from_ref(&old));
         let b = Hub::load(
             &client_store,
             &[Record {
@@ -740,7 +755,6 @@ mod tests {
                 device: [1; 16],
                 ..old.clone()
             }],
-            false,
         );
         assert!(!a.can_resume(old.ticket) && !b.can_resume(old.ticket));
         let (host, client) = session(&a, &b, Method::Pair(Some([1; 16])), 2);
@@ -763,7 +777,7 @@ mod tests {
         std::fs::remove_file(&blocked).unwrap();
         assert!(!a.sync(&mut records));
         store.write(Slot::Host, &[3; 32]).unwrap();
-        assert!(Hub::load(&store, &records, true).can_resume(ticket));
+        assert!(Hub::load(&store, &records).can_resume(ticket));
         a.disconnect(ticket, true);
         assert!(host.task.join().unwrap() && client.task.join().unwrap());
         assert_eq!(store.read(Slot::Host).unwrap(), Some([3; 32]));
@@ -771,7 +785,7 @@ mod tests {
 
     #[test]
     fn expired_or_stale_decisions_do_not_approve_a_request() {
-        let a = Hub::load(&KeyStore::default(), &[], true);
+        let a = Hub::default();
         let b = Hub::default();
         let (host, client) = session(&a, &b, Method::Pair(None), 2);
         let mut stale = wait_for_prompt(&a);
@@ -787,9 +801,9 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_and_discovery_off_never_grant_access() {
+    fn either_side_can_cancel_a_direct_ip_request() {
         for cancel_host in [true, false] {
-            let a = Hub::load(&KeyStore::default(), &[], true);
+            let a = Hub::default();
             let b = Hub::default();
             let (host, client) = session(&a, &b, Method::Pair(None), 2);
             let pa = wait_for_prompt(&a);
@@ -800,9 +814,6 @@ mod tests {
             assert!(a.prompt().is_none() && b.prompt().is_none());
             assert!(a.0.lock().unwrap().peers.is_empty() && b.0.lock().unwrap().peers.is_empty());
             assert!(host.events.is_empty() && client.events.is_empty());
-            a.enable(false);
-            let (host, client) = session(&a, &b, Method::Pair(None), 2);
-            assert!(!host.task.join().unwrap() && !client.task.join().unwrap());
         }
     }
 }

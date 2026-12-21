@@ -58,6 +58,12 @@ impl Page {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManualMode {
+    Key,
+    Request,
+}
+
 pub struct App {
     prefs: Preferences,
     locale: Locale,
@@ -71,7 +77,7 @@ pub struct App {
     code: Credential,
     hub: Hub,
     discovery: Option<mdns_sd::Result<Discovery>>,
-    manual: bool,
+    manual: Option<ManualMode>,
     removing: Option<DeviceId>,
     last_prompt: Option<Instant>,
     pair_storage_error: bool,
@@ -370,9 +376,9 @@ impl App {
             save_error,
             positions: std::sync::Arc::new(std::sync::Mutex::new(prefs.positions.clone())),
             locale: prefs.language.resolve(),
-            hub: Hub::load(&store, &prefs.pairs, prefs.discoverable),
+            hub: Hub::load(&store, &prefs.pairs),
             discovery: None,
-            manual: false,
+            manual: None,
             removing: None,
             last_prompt: None,
             pair_storage_error: false,
@@ -939,7 +945,7 @@ impl App {
         });
     }
 
-    fn manual_fields(&mut self, ui: &mut Ui, running: bool) {
+    fn manual_fields(&mut self, ui: &mut Ui) {
         let lang = self.locale;
         if self.prefs.host {
             ui.horizontal(|ui| {
@@ -966,17 +972,32 @@ impl App {
         } else {
             ui.horizontal(|ui| {
                 field_label(ui, lang.text("主控地址", "Host IP"), 76.);
-                if running {
-                    ui.label(text(&self.prefs.addr, 15., ACCENT).monospace());
-                } else {
-                    ui.add(
-                        TextEdit::singleline(&mut self.prefs.addr)
-                            .margin(Margin::symmetric(8, 6))
-                            .hint_text("192.168.1.10")
-                            .desired_width(f32::INFINITY),
-                    );
+                ui.add(
+                    TextEdit::singleline(&mut self.prefs.addr)
+                        .margin(Margin::symmetric(8, 6))
+                        .hint_text("192.168.1.10")
+                        .desired_width(f32::INFINITY),
+                );
+            });
+            ui.horizontal(|ui| {
+                field_label(ui, lang.text("验证方式", "Verify via"), 76.);
+                for (mode, label) in [
+                    (ManualMode::Key, lang.text("输入密钥", "Enter key")),
+                    (ManualMode::Request, lang.text("主控验证", "Host approval")),
+                ] {
+                    if ui
+                        .radio_value(&mut self.manual, Some(mode), label)
+                        .changed()
+                    {
+                        self.show_key = false;
+                        self.error = Message::Empty;
+                        self.session = None;
+                    }
                 }
             });
+            if self.manual == Some(ManualMode::Request) {
+                return;
+            }
         }
         ui.horizontal(|ui| {
             field_label(ui, lang.text("配对密钥", "Pairing key"), 76.);
@@ -995,7 +1016,7 @@ impl App {
             .password(!self.show_key)
             .desired_width(w)
             .hint_text(lang.text("粘贴主控机密钥", "Paste the host’s key"));
-            ui.add_enabled(!self.prefs.host && !running, edit);
+            ui.add_enabled(!self.prefs.host, edit);
             let mut key_button = |label| {
                 ui.add_sized([button_width, 30.], Button::new(text(label, 14., ACCENT)))
                     .clicked()
@@ -1025,26 +1046,25 @@ impl App {
                 &self.key.value[32..]
             ));
         }
-        note(
-            ui,
-            if self.prefs.host {
+        if self.prefs.host {
+            note(
+                ui,
                 lang.text(
                     "密钥会保留，仅分享给可信设备。",
                     "Share this key only with trusted devices.",
-                )
-            } else {
-                lang.text(
-                    "连接即允许主控机操作本机。",
-                    "Connecting lets the host control this computer.",
-                )
-            },
-        );
+                ),
+            );
+        }
         self.credential_error(ui);
     }
 
     fn connection(&mut self, ui: &mut Ui, running: bool, view: &View) {
         let lang = self.locale;
         ui.vertical(|ui| {
+            let manual_join = !running && !self.prefs.host && self.manual.is_some();
+            if manual_join {
+                ui.spacing_mut().item_spacing.y = 4.;
+            }
             ui.horizontal(|ui| {
                 title(ui, lang.text("设备连接", "Connection"));
                 if running {
@@ -1069,7 +1089,7 @@ impl App {
                         let selected = self.prefs.host == host;
                         if tab(ui, w, label, selected) {
                             self.discovery = None;
-                            self.manual = false;
+                            self.manual = None;
                             self.prefs.host = host;
                             self.show_key = false;
                             self.copied = None;
@@ -1082,7 +1102,9 @@ impl App {
                         }
                     }
                 });
-                ui.add_space(3.);
+                if !manual_join {
+                    ui.add_space(3.);
+                }
             }
             ui.horizontal(|ui| {
                 field_label(ui, lang.text("本机名称", "Name"), 76.);
@@ -1098,7 +1120,7 @@ impl App {
                     );
                 }
             });
-            if !self.prefs.host && !running && !self.manual {
+            if !self.prefs.host && !running && self.manual.is_none() {
                 self.nearby(ui);
             } else if self.prefs.host {
                 self.sharing_status(ui, view, running);
@@ -1108,8 +1130,8 @@ impl App {
                     ui.label(text(&self.prefs.addr, 15., ACCENT).monospace());
                 });
             }
-            if self.manual && (!running || self.prefs.host) {
-                self.manual_fields(ui, running);
+            if self.manual.is_some() && (!running || self.prefs.host) {
+                self.manual_fields(ui);
             }
             if running {
                 let label = if self.prefs.host {
@@ -1129,20 +1151,24 @@ impl App {
                     self.show_key = false;
                     self.error = Message::Empty;
                 }
-            } else if (self.prefs.host || self.manual)
-                && primary_action(
-                    ui,
-                    if self.prefs.host {
-                        lang.text("开始共享", "Start sharing")
-                    } else {
-                        lang.text("连接主控机", "Connect to host")
-                    },
-                )
-            {
-                self.launch(Method::Manual);
+            } else if self.prefs.host {
+                if primary_action(ui, lang.text("开始共享", "Start sharing")) {
+                    self.launch(Method::Manual);
+                }
+            } else if let Some(mode) = self.manual {
+                let (label, method) = match mode {
+                    ManualMode::Key => (lang.text("连接主控机", "Connect to host"), Method::Manual),
+                    ManualMode::Request => (
+                        lang.text("请求连接", "Request connection"),
+                        Method::Pair(None),
+                    ),
+                };
+                if primary_action(ui, label) {
+                    self.launch(method);
+                }
             }
             if self.prefs.host || !running {
-                let label = match (self.manual, self.prefs.host) {
+                let label = match (self.manual.is_some(), self.prefs.host) {
                     (true, true) => lang.text("收起手动配对", "Hide manual pairing"),
                     (true, false) => lang.text("返回附近设备", "Back to nearby hosts"),
                     (false, true) => lang.text("手动配对", "Manual pairing"),
@@ -1150,7 +1176,7 @@ impl App {
                 };
                 ui.horizontal(|ui| {
                     if inline_action(ui, label).clicked() {
-                        self.manual = !self.manual;
+                        self.manual = self.manual.is_none().then_some(ManualMode::Key);
                         self.show_key = false;
                         self.error = Message::Empty;
                     }
@@ -1308,8 +1334,8 @@ impl App {
         divider(ui);
         title(ui, lang.text("手动配对密钥", "Manual pairing key"));
         note(ui, lang.text(
-            "只有手动连接才需要这串密钥。附近设备点「加入」，核对两边的六位验证码即可。",
-            "Only manual connections need this key. For nearby hosts, click Join and compare the six digits.",
+            "只有选择「输入密钥」时才需要这串密钥。通过「主控验证」或附近设备加入时，核对两边的六位验证码即可。",
+            "Only the Enter key option requires this key. For host approval or nearby hosts, compare the six digits on both screens.",
         ));
         if (self.prefs.host || !running)
             && inline_action(
@@ -1322,7 +1348,7 @@ impl App {
             )
             .clicked()
         {
-            self.manual = true;
+            self.manual = Some(ManualMode::Key);
             self.navigate(Page::Home);
         }
         if running {
@@ -1344,7 +1370,7 @@ impl App {
             note(
                 ui,
                 lang.text(
-                    "更换后，只有手动连接的接收机需要重新填写。",
+                    "更换后，只有使用这串密钥的接收机需要重新填写。",
                     "Only devices using this manual key will need the new one.",
                 ),
             );
@@ -1364,8 +1390,8 @@ impl App {
             note(
                 ui,
                 lang.text(
-                    "忘记后，下次连接需要重新输入密钥。",
-                    "You’ll need to enter the key again next time.",
+                    "忘记后，下次使用密钥连接时需要重新填写。",
+                    "You’ll need to enter the key again next time you use this option.",
                 ),
             );
             if inline_action(ui, lang.text("忘记密钥", "Forget key")).clicked() {
@@ -1483,36 +1509,64 @@ impl App {
         }
     }
 
+    fn connection_hint(&self) -> &'static str {
+        let lang = self.locale;
+        match (self.prefs.host, self.manual) {
+            (false, Some(ManualMode::Request)) => lang.text(
+                "主控机开始共享后，即使关闭发现也能收到请求。点击「请求连接」后，核对两边的六位验证码，再在两台电脑上确认。已配对请返回附近设备，点击「连接」。",
+                "Start sharing on the host. Discovery can stay off. Request a connection, compare the six digits and approve on both computers. Already paired? Go back to nearby hosts and click Connect.",
+            ),
+            (false, Some(ManualMode::Key)) => lang.text(
+                "从主控机的「手动配对」复制完整密钥，粘贴到左侧。连接后，主控机可以操作本机。",
+                "Copy the full key from Manual pairing on the host and paste it on the left. Connecting lets the host control this computer.",
+            ),
+            (false, None) => lang.text(
+                "在主控机上点击「开始共享」，然后从左侧列表选择主控机。连接后，主控机可以操作本机。",
+                "Click “Start sharing” on the host, then choose it on the left. Connecting lets the host control this computer.",
+            ),
+            (true, None) if !self.prefs.discoverable => lang.text(
+                "展开「手动配对」查看本机 IPv4 地址。在接收机上选择「手动连接」，输入地址后可请求主控验证或使用密钥连接。",
+                "Open Manual pairing to see this computer’s IPv4 address. On the receiver, choose Connect manually and enter the address to request approval or use a key.",
+            ),
+            (true, Some(_)) => lang.text(
+                "接收机输入本机 IPv4 地址后，可选择「主控验证」请求加入。若选择「输入密钥」，请仅向可信设备私下提供完整密钥。",
+                "Receivers can request approval using this IPv4 address. For key-based connections, share the full key privately with trusted devices only.",
+            ),
+            (true, None) => lang.text(
+                "在另一台电脑选择「加入主控机」，在这台电脑旁点击「加入」。核对两边的六位验证码，再确认配对。",
+                "Choose “Join a host” on the other computer and select this Mac or PC. Compare the six digits before approving on both screens.",
+            ),
+        }
+    }
+
     fn home(&mut self, ui: &mut Ui, view: &View, running: bool) {
-        let columns = ui.scope(|ui| {
-            let gap = ui.spacing().item_spacing.x;
-            ui.spacing_mut().item_spacing.x = 48.;
-            ui.columns(2, |cols| {
-                for col in &mut *cols {
-                    col.spacing_mut().item_spacing.x = gap;
-                }
-                self.connection(&mut cols[0], running, view);
-                let right = &mut cols[1];
-                self.layout(right, view, running);
-                divider(right);
-                if view.peers.iter().any(|p| p.id != LOCAL) {
-                    self.files(right, view);
-                } else {
-                    let lang = self.locale;
-                    title(right, lang.text("连接另一台电脑", "Connect another computer"));
-                    note(right, if self.manual {
-                        lang.text("仅与可信设备私下分享主控机的 IPv4 地址和完整配对密钥。", "Share the host’s IPv4 address and full manual key privately with trusted devices only.")
-                    } else if self.prefs.host && !self.prefs.discoverable {
-                        lang.text("在「设备管理」中开启局域网发现，或使用手动配对。", "Enable discovery in Devices, or use manual pairing.")
-                    } else if self.prefs.host {
-                        lang.text("在另一台电脑选择「加入主控机」，在这台电脑旁点击「加入」。核对两边的六位验证码，再确认配对。", "Choose “Join a host” on the other computer and select this Mac or PC. Compare the six digits before approving on both screens.")
+        let columns = ui
+            .scope(|ui| {
+                let gap = ui.spacing().item_spacing.x;
+                ui.spacing_mut().item_spacing.x = 48.;
+                ui.columns(2, |cols| {
+                    for col in &mut *cols {
+                        col.spacing_mut().item_spacing.x = gap;
+                    }
+                    self.connection(&mut cols[0], running, view);
+                    let right = &mut cols[1];
+                    self.layout(right, view, running);
+                    divider(right);
+                    if view.peers.iter().any(|p| p.id != LOCAL) {
+                        self.files(right, view);
                     } else {
-                        lang.text("在主控机上点击「开始共享」，然后从左侧列表选择主控机。连接后，主控机可以操作本机。", "Click “Start sharing” on the host, then choose it on the left. Connecting lets the host control this computer.")
-                    });
-                }
-                self.clipboard_status(right, view);
-            });
-        }).response.rect;
+                        let lang = self.locale;
+                        title(
+                            right,
+                            lang.text("连接另一台电脑", "Connect another computer"),
+                        );
+                        note(right, self.connection_hint());
+                    }
+                    self.clipboard_status(right, view);
+                });
+            })
+            .response
+            .rect;
         ui.painter().vline(
             columns.center().x,
             columns.y_range(),

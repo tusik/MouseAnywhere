@@ -6,7 +6,7 @@ impl App {
         let enabled = if host {
             running && self.prefs.discoverable && !matches!(view.status, Message::Starting)
         } else {
-            !running
+            !running && self.manual.is_none()
         };
         if !enabled {
             self.discovery = None;
@@ -26,8 +26,8 @@ impl App {
             note(
                 ui,
                 lang.text(
-                    "已关闭局域网发现，已配对设备仍可通过地址连接。",
-                    "Discovery is off. Paired devices can use the saved address.",
+                    "已关闭局域网发现，共享时仍可通过 IP 请求连接。",
+                    "Discovery is off. Devices can still request access by IP while sharing.",
                 ),
             );
         } else if matches!(self.discovery, Some(Err(_))) {
@@ -163,10 +163,16 @@ impl App {
     pub(super) fn devices(&mut self, ui: &mut Ui) {
         let lang = self.locale;
         if self.prefs.host {
-            if toggle(ui,&mut self.prefs.discoverable,lang.text("允许附近的电脑发现本机","Allow nearby computers to find me"),
-                lang.text("关闭后不再接受新验证码配对，已配对设备仍可连接。","Turning this off blocks new code requests. Paired computers can still connect.")) {
-                self.hub.enable(self.prefs.discoverable);
-                self.discovery=None;
+            if toggle(
+                ui,
+                &mut self.prefs.discoverable,
+                lang.text("允许附近的电脑发现本机", "Allow nearby computers to find me"),
+                lang.text(
+                    "关闭后停止广播，知道本机 IP 的设备仍可请求验证或使用密钥连接。",
+                    "Turning this off stops advertising. Devices with your IP can still request approval or use a key.",
+                ),
+            ) {
+                self.discovery = None;
                 self.save_settings();
             }
             divider(ui);
