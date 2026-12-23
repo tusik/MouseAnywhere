@@ -1788,6 +1788,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "postcard",
  "rand 0.8.8",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",

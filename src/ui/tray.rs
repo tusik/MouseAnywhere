@@ -6,6 +6,7 @@ use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 
+#[derive(Clone, Copy)]
 enum Action {
     Show,
     Stop,
@@ -25,7 +26,17 @@ pub(super) struct Tray {
 }
 
 impl Tray {
-    pub(super) fn new(ctx: &Context) -> Result<Self, Box<dyn std::error::Error>> {
+    pub(super) fn new(
+        cc: &eframe::CreationContext<'_>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        #[cfg(windows)]
+        let window = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let RawWindowHandle::Win32(handle) = cc.window_handle()?.as_raw() else {
+                return Err("Expected a Win32 main window".into());
+            };
+            handle
+        };
         let status = MenuItem::new("MouseAnywhere", false, None);
         let show = MenuItem::with_id("show", "Show MouseAnywhere", true, None);
         let stop = MenuItem::with_id("stop", "Stop sharing", false, None);
@@ -47,11 +58,12 @@ impl Tray {
         #[cfg(windows)]
         let icon = builder.with_icon(icon).build()?;
 
-        // Native callbacks only wake the event loop. Session and window changes run in update.
         let (tx, actions) = crossbeam_channel::unbounded();
-        let ctx = ctx.clone();
+        let ctx = cc.egui_ctx.clone();
         let send = move |action| {
             if tx.send(action).is_ok() {
+                #[cfg(windows)]
+                wake_window(window, action);
                 ctx.request_repaint();
             }
         };
@@ -122,6 +134,40 @@ impl Tray {
     }
 }
 
+#[cfg(windows)]
+fn wake_window(window: raw_window_handle::Win32WindowHandle, action: Action) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, WM_CLOSE,
+        WM_PAINT,
+    };
+
+    let hwnd = window.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    // tray-icon dispatches on the same thread that created the main window.
+    unsafe {
+        match action {
+            Action::Show => {
+                // SW_RESTORE would also unmaximize a hidden maximized window.
+                let command = if IsIconic(hwnd) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                };
+                ShowWindow(hwnd, command);
+                SetForegroundWindow(hwnd);
+            }
+            Action::Quit | Action::Stop => {
+                // A hidden window can miss winit's normal redraw. Queue the close
+                // before the frame so eframe sees it in the same update as Quit.
+                // Post asynchronously so the menu callback returns before tray teardown.
+                if matches!(action, Action::Quit) {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                PostMessageW(hwnd, WM_PAINT, 0, 0);
+            }
+        }
+    }
+}
+
 impl App {
     pub(super) fn handle_tray(&mut self, ctx: &Context) {
         while let Some(tray) = &mut self.tray {
@@ -134,7 +180,9 @@ impl App {
                 Action::Quit => {
                     // Let eframe close normally and App::drop stop the workers and save settings.
                     self.tray = None;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    if !ctx.input(|i| i.viewport().close_requested()) {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
                     return;
                 }
             }
@@ -299,5 +347,71 @@ mod tests {
             assert_eq!(commands.contains(&ViewportCommand::CancelClose), enabled);
             assert_eq!(commands.contains(&ViewportCommand::Visible(false)), enabled);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use raw_window_handle::Win32WindowHandle;
+    use std::{num::NonZeroIsize, ptr::null_mut};
+    use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+
+    fn with_hidden_window(test: impl FnOnce(HWND, Win32WindowHandle)) {
+        // Use a built-in window class without starting an event loop.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                windows_sys::w!("STATIC"),
+                std::ptr::null(),
+                WS_POPUP,
+                -100,
+                -100,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                std::ptr::null(),
+            );
+            let window = Win32WindowHandle::new(NonZeroIsize::new(hwnd as isize).unwrap());
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            test(hwnd, window);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn restores_hidden_and_minimized_windows_without_a_paint_event() {
+        with_hidden_window(|hwnd, window| unsafe {
+            wake_window(window, Action::Show);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+
+            ShowWindow(hwnd, SW_MINIMIZE);
+            assert_ne!(IsIconic(hwnd), 0);
+            wake_window(window, Action::Show);
+            assert_eq!(IsIconic(hwnd), 0);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+        });
+    }
+
+    #[test]
+    fn quit_queues_close_before_the_frame_without_showing_the_window() {
+        with_hidden_window(|hwnd, window| unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            let mut next_message = || {
+                assert_ne!(
+                    PeekMessageW(&mut msg, hwnd, WM_PAINT, WM_CLOSE, PM_REMOVE),
+                    0
+                );
+                msg.message
+            };
+            wake_window(window, Action::Stop);
+            assert_eq!(next_message(), WM_PAINT);
+            wake_window(window, Action::Quit);
+            assert_eq!(next_message(), WM_CLOSE);
+            assert_eq!(next_message(), WM_PAINT);
+            assert_eq!(IsWindowVisible(hwnd), 0);
+        });
     }
 }

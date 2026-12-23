@@ -376,7 +376,7 @@ impl App {
         }
         let store = KeyStore::new(path.as_deref());
         let mut app = Self {
-            tray: tray::Tray::new(&cc.egui_ctx)
+            tray: tray::Tray::new(cc)
                 .map_err(|err| eprintln!("Tray: {err}"))
                 .ok(),
             path,
