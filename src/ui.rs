@@ -17,6 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
 mod pairing;
 #[cfg(target_os = "macos")]
 mod permissions;
@@ -356,8 +358,13 @@ fn device_picker<'a>(
 }
 
 impl App {
+    #[cfg(not(target_os = "linux"))]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup(&cc.egui_ctx);
+        Self::with_tray(tray::Tray::new(cc))
+    }
+
+    fn with_tray(tray: Result<tray::Tray, Box<dyn std::error::Error>>) -> Self {
         let loaded = settings::path().and_then(|path| {
             Preferences::load(&path)
                 .map(|prefs| (path, prefs))
@@ -384,9 +391,7 @@ impl App {
         }
         let store = KeyStore::new(path.as_deref());
         let mut app = Self {
-            tray: tray::Tray::new(&cc.egui_ctx)
-                .map_err(|err| eprintln!("Tray: {err}"))
-                .ok(),
+            tray: tray.map_err(|err| eprintln!("Tray: {err}")).ok(),
             path,
             save_error,
             positions: std::sync::Arc::new(std::sync::Mutex::new(prefs.positions.clone())),
@@ -1631,19 +1636,18 @@ impl App {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.handle_tray(ctx);
-        let refocused = ctx.input(|i| i.events.contains(&Event::WindowFocused(true)));
-        if self.prefs.language == Language::System && refocused {
-            self.locale = Language::System.resolve();
-        }
+        self.render(ctx);
+    }
+}
+
+impl App {
+    fn refresh_session(&mut self) -> (bool, View) {
         let running = self.session.as_ref().is_some_and(Session::running);
         let view = self.session.as_ref().map(Session::view).unwrap_or_default();
-        #[cfg(target_os = "macos")]
-        if !running && (refocused || (self.page == Page::Home && self.access.is_none())) {
-            self.access = Some(crate::platform::access_report(self.prefs.host));
-        }
         self.update_discovery(running, &view);
         if self.prefs.host {
             for peer in view.peers.iter().filter(|p| p.id != LOCAL) {
@@ -1654,11 +1658,27 @@ impl eframe::App for App {
                 }
             }
         }
+        (running, view)
+    }
+
+    fn render(&mut self, ctx: &Context) {
+        let refocused = ctx.input(|i| i.events.contains(&Event::WindowFocused(true)));
+        if self.prefs.language == Language::System && refocused {
+            self.locale = Language::System.resolve();
+        }
+        let (running, view) = self.refresh_session();
+        #[cfg(target_os = "macos")]
+        if !running && (refocused || (self.page == Page::Home && self.access.is_none())) {
+            self.access = Some(crate::platform::access_report(self.prefs.host));
+        }
+        #[cfg(not(target_os = "linux"))]
         if self.background(ctx, running, &view) {
             self.save_settings();
             ctx.request_repaint_after(Duration::from_millis(500));
             return;
         }
+        #[cfg(target_os = "linux")]
+        self.refresh_tray(running, &view, false);
         if self.page != Page::Home
             && self.hub.prompt().is_none()
             && !ctx.memory(|m| m.any_popup_open() || m.focused().is_some())

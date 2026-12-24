@@ -28,7 +28,8 @@ cargo build --release --locked
 1. 在连接键鼠的电脑上启动主控，在另一台电脑上选择接收。可按[快速开始](../README.md#连接两台电脑)配对。关闭局域网发现时，也可输入主控 IP 请求验证或使用密钥。
 2. 按实际位置排列屏幕。先测试移到边缘穿屏，再按 **F10** 返回主控。桌面快捷键可能占用 F8 或 F9，穿屏功能仍可使用。Linux 与 Windows 使用相同的 Ctrl 快捷键，控制 Mac 时默认将 Ctrl 映射到 Command，Super 映射到 Control。
 3. 在两端按需开启剪贴板同步。Linux 监听复制到剪贴板的内容，鼠标选中文字不会触发同步。文件同步依赖文件管理器提供标准的 `text/uri-list` 格式。
-4. 支持 StatusNotifierItem 的桌面可以关闭窗口后从托盘恢复。没有可用托盘时，关闭窗口将退出应用。
+4. X11 和 Wayland 桌面都可以使用系统托盘。桌面需要支持 StatusNotifierItem，且「设置 → 通用 → 关闭窗口后在后台运行」已打开。关闭窗口后连接会保留，点击托盘图标或选择「显示窗口」可以重新打开窗口。也可以直接在托盘菜单中停止共享、断开连接或退出。
+5. 如果桌面没有可用托盘，关闭窗口会退出应用。如果托盘服务在后台运行期间消失，主窗口会自动重新打开。Wayland 下窗口的位置和焦点由桌面决定。
 
 X11 接收端需要 XTEST，剪贴板监听需要 XFIXES。穿屏时应用会请求亮屏，电脑必须保持唤醒和连接。每台电脑按一个逻辑桌面计算穿屏边缘，调整分辨率或键盘布局后请重新启动共享。特殊键、非美式键盘和不同桌面环境仍需实机验证。
 
@@ -41,7 +42,10 @@ X11 接收端需要 XTEST，剪贴板监听需要 XFIXES。穿屏时应用会请
 ```sh
 cargo test --locked
 XDG_SESSION_TYPE=x11 xvfb-run -a cargo test --locked platform:: -- --ignored --test-threads=1 --skip private_bus
+XDG_SESSION_TYPE=x11 xvfb-run -a dbus-run-session -- env MOUSEANYWHERE_PRIVATE_TEST_BUS=1 XDG_CONFIG_HOME="$(mktemp -d)" cargo test --locked private_bus_tray_lifecycle -- --ignored
 for role in host receiver; do
     dbus-run-session -- env MOUSEANYWHERE_PRIVATE_TEST_BUS=1 cargo test --locked "private_bus_$role" -- --ignored
 done
 ```
+
+Linux 构建流程还在无 XWayland 的 Weston 会话中运行同一套托盘测试，检查窗口反复关闭和恢复、隐藏时停止和退出。主控与接收的授权测试使用隔离的模拟门户和 EI 连接，真实桌面的授权弹窗和设备支持需要在目标机器上确认。

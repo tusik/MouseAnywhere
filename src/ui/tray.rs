@@ -1,4 +1,7 @@
-use super::{App, Context, Locale, Message, Page, View, ViewportCommand, CURSOR_POINTS, INK, LIME};
+use super::{App, Locale, Message, Page, View, CURSOR_POINTS, INK, LIME};
+#[cfg(any(not(target_os = "linux"), test))]
+use super::{Context, ViewportCommand};
+#[cfg(not(target_os = "linux"))]
 use crossbeam_channel::Receiver;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -17,7 +20,8 @@ struct Labels {
     running: bool,
 }
 
-enum Action {
+#[derive(Clone, Copy)]
+pub(super) enum Action {
     Show,
     Stop,
     Quit,
@@ -26,18 +30,48 @@ enum Action {
 pub(super) struct Tray {
     menu: MenuHandle,
     labels: Option<(Locale, bool, Option<Message>)>,
+    #[cfg(not(target_os = "linux"))]
     actions: Receiver<Action>,
+    #[cfg(not(target_os = "linux"))]
     hidden: bool,
     offers: Vec<crate::wire::Id>,
 }
 
 impl Tray {
-    pub(super) fn new(ctx: &Context) -> Result<Self, Box<dyn std::error::Error>> {
-        // Native callbacks only wake the event loop. Session and window changes run in update.
+    #[cfg(target_os = "linux")]
+    pub(super) fn new(
+        send: impl Fn(Action) + Send + Sync + 'static,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(Self {
+            menu: MenuHandle::new(send)?,
+            labels: None,
+            offers: Vec::new(),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn available(&self) -> bool {
+        !self.menu.closed()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn new(
+        cc: &eframe::CreationContext<'_>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        #[cfg(windows)]
+        let window = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let RawWindowHandle::Win32(handle) = cc.window_handle()?.as_raw() else {
+                return Err("Expected a Win32 main window".into());
+            };
+            handle
+        };
         let (tx, actions) = crossbeam_channel::unbounded();
-        let ctx = ctx.clone();
+        let ctx = cc.egui_ctx.clone();
         let send = move |action| {
             if tx.send(action).is_ok() {
+                #[cfg(windows)]
+                native::wake_window(window, action);
                 ctx.request_repaint();
             }
         };
@@ -74,6 +108,7 @@ impl Tray {
         });
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn restore(&mut self, ctx: &Context) {
         self.hidden = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -83,16 +118,9 @@ impl Tray {
 }
 
 impl App {
+    #[cfg(not(target_os = "linux"))]
     pub(super) fn handle_tray(&mut self, ctx: &Context) {
         while let Some(tray) = &mut self.tray {
-            #[cfg(target_os = "linux")]
-            if tray.menu.closed() {
-                if tray.hidden {
-                    tray.restore(ctx);
-                }
-                self.tray = None;
-                return;
-            }
             let Ok(action) = tray.actions.try_recv() else {
                 break;
             };
@@ -102,14 +130,35 @@ impl App {
                 Action::Quit => {
                     // Let eframe close normally and App::drop stop the workers and save settings.
                     self.tray = None;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    if !ctx.input(|i| i.viewport().close_requested()) {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
                     return;
                 }
             }
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
     pub(super) fn background(&mut self, ctx: &Context, running: bool, view: &View) -> bool {
+        let Some(tray) = &mut self.tray else {
+            return false;
+        };
+        if hide_on_close(ctx, self.prefs.close_to_tray) {
+            self.show_key = false;
+            tray.hidden = true;
+        }
+
+        let hidden = tray.hidden;
+        if self.refresh_tray(running, view, hidden) {
+            self.tray.as_mut().unwrap().restore(ctx);
+            return false;
+        }
+        hidden
+    }
+
+    // Return true for new requests that need a window even while in the tray.
+    pub(super) fn refresh_tray(&mut self, running: bool, view: &View, hidden: bool) -> bool {
         let Some(tray) = &mut self.tray else {
             return false;
         };
@@ -118,11 +167,6 @@ impl App {
             self.prefs.host,
             running.then_some(&view.status),
         );
-        if hide_on_close(ctx, self.prefs.close_to_tray) {
-            self.show_key = false;
-            tray.hidden = true;
-        }
-
         // Wake once per new request, even when a different peer already has an offer open.
         let offers: Vec<_> = view
             .peers
@@ -132,23 +176,23 @@ impl App {
             .collect();
         let new_file = offers.iter().any(|id| !tray.offers.contains(id));
         tray.offers = offers;
-        if tray.hidden && running {
+        if hidden && running {
             let new_pair = self
                 .hub
                 .prompt()
                 .is_some_and(|p| Some(p.deadline) != self.last_prompt);
             if new_file || new_pair {
-                tray.restore(ctx);
                 if new_file {
                     self.navigate(Page::Home);
                 }
-                return false;
+                return true;
             }
         }
-        tray.hidden
+        false
     }
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn hide_on_close(ctx: &Context, enabled: bool) -> bool {
     if !enabled || !ctx.input(|i| i.viewport().close_requested()) {
         return false;

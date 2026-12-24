@@ -25,6 +25,11 @@ jobs:
       - name: Exercise input, display wake and clipboard in an isolated X server
         run: |
           xvfb-run -a cargo test --locked platform:: -- --ignored --test-threads=1 --skip private_bus
+      - name: Check tray actions with a hidden X11 window
+        run: |
+          timeout 45s xvfb-run -a dbus-run-session -- env MOUSEANYWHERE_PRIVATE_TEST_BUS=1 \
+            XDG_CONFIG_HOME="$(mktemp -d)" LIBGL_ALWAYS_SOFTWARE=1 \
+            cargo test --locked private_bus_tray_lifecycle -- --ignored --nocapture
       - name: Exercise both Wayland roles with a private portal and EI sockets
         run: |
           set -o pipefail
@@ -49,7 +54,7 @@ jobs:
             done
             exit 1
           '
-      - name: Check a native Wayland window opens without XWayland
+      - name: Check tray actions and native Wayland rendering without XWayland
         run: |
           export XDG_RUNTIME_DIR=$(mktemp -d) XDG_SESSION_TYPE=wayland
           unset DISPLAY
@@ -61,6 +66,8 @@ jobs:
             sleep 0.25
           done
           export WAYLAND_DISPLAY=wayland-test LIBGL_ALWAYS_SOFTWARE=1
+          timeout 45s dbus-run-session -- env MOUSEANYWHERE_PRIVATE_TEST_BUS=1 \
+            XDG_CONFIG_HOME="$(mktemp -d)" cargo test --locked private_bus_tray_lifecycle -- --ignored --nocapture
           WAYLAND_DEBUG=client target/release/mouse-anywhere 2>target/wayland.log &
           app=$!
           trap 'kill "$app" "$compositor"' EXIT
