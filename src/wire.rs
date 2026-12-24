@@ -1,4 +1,5 @@
 pub mod pairing;
+use crate::desktop::{Desktop, Monitor};
 use crate::i18n::Message;
 use crate::router::{Cell, Direction, EdgeRange, LOCAL};
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -23,6 +24,8 @@ pub type DeviceId = [u8; 16];
 pub type Key = [u8; 32];
 pub const MAX_RECEIVERS: usize = 8;
 const LAYOUT_SYNC: u8 = 1;
+const MONITORS: u8 = 2;
+const MAX_MONITORS: usize = 64;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -133,7 +136,7 @@ impl Link {
 }
 
 pub enum Event {
-    Joined(Id, String, Screen, Link, Option<DeviceId>),
+    Joined(Id, String, Desktop, Link, Option<DeviceId>),
     Message(Id, Packet),
     Left(Id),
     Failed(Message),
@@ -234,7 +237,7 @@ fn receive(
 
 struct Hello {
     name: String,
-    size: Screen,
+    desktop: Desktop,
     platform: Option<Platform>,
     device: Option<DeviceId>,
     layout_sync: bool,
@@ -246,9 +249,12 @@ fn decode_hello(bytes: &[u8]) -> Result<Hello> {
     let (Packet::Hello(name, size), extra) = postcard::take_from_bytes(bytes)? else {
         return Err("invalid handshake".into());
     };
+    if !valid_name(&name) || !(32..=65536).contains(&size.w) || !(32..=65536).contains(&size.h) {
+        return Err("invalid device".into());
+    }
     let mut hello = Hello {
         name,
-        size,
+        desktop: size.into(),
         platform: None,
         device: None,
         layout_sync: false,
@@ -259,9 +265,24 @@ fn decode_hello(bytes: &[u8]) -> Result<Hello> {
         if !extra.is_empty() {
             let (device, features) = postcard::take_from_bytes(extra)?;
             hello.device = Some(device);
-            hello.layout_sync = features
-                .first()
-                .is_some_and(|flags| flags & LAYOUT_SYNC != 0);
+            if let Some((&flags, data)) = features.split_first() {
+                hello.layout_sync = flags & LAYOUT_SYNC != 0;
+                if flags & MONITORS != 0 {
+                    let (count, mut rest) = postcard::take_from_bytes::<usize>(data)?;
+                    if !(1..=MAX_MONITORS).contains(&count) {
+                        return Err("invalid monitor count".into());
+                    }
+                    let mut monitors = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let (monitor, tail) = postcard::take_from_bytes::<Monitor>(rest)?;
+                        monitors.push(monitor);
+                        rest = tail;
+                    }
+                    hello.desktop = Desktop::from_monitors(monitors)
+                        .filter(|d| d.size == size && d.native((0, 0)) == (0, 0))
+                        .ok_or("invalid monitor layout")?;
+                }
+            }
         }
     }
     Ok(hello)
@@ -309,7 +330,7 @@ pub fn connect(
     mut stream: TcpStream,
     auth: Auth,
     name: String,
-    size: Screen,
+    desktop: impl Into<Desktop>,
     device: DeviceId,
     events: Sender<Event>,
 ) -> Result<()> {
@@ -317,20 +338,23 @@ pub fn connect(
     let cipher = verified.cipher.clone();
     let mut encrypted = vec![0; 65535];
     let mut plain = vec![0; 65535];
-    send(
-        &mut stream,
-        &cipher,
-        &(
-            Packet::Hello(name, size),
-            LOCAL_PLATFORM,
-            device,
-            LAYOUT_SYNC,
-        ),
-        &mut encrypted,
-    )?;
+    let desktop = desktop.into();
+    let hello = Packet::Hello(name, desktop.size);
+    let prefix = (hello, LOCAL_PLATFORM, device);
+    // Only the controller routes remote deltas. Legacy peers ignore the suffix.
+    if !auth.host && (2..=MAX_MONITORS).contains(&desktop.monitors.len()) {
+        send(
+            &mut stream,
+            &cipher,
+            &(prefix, LAYOUT_SYNC | MONITORS, &desktop.monitors),
+            &mut encrypted,
+        )?;
+    } else {
+        send(&mut stream, &cipher, &(prefix, LAYOUT_SYNC), &mut encrypted)?;
+    }
     let Hello {
         name,
-        size: screen,
+        desktop,
         platform,
         device,
         layout_sync,
@@ -340,10 +364,6 @@ pub fn connect(
         &mut encrypted,
         &mut plain,
     )?)?;
-    if !valid_name(&name) || !(32..=65536).contains(&screen.w) || !(32..=65536).contains(&screen.h)
-    {
-        return Err("invalid device".into());
-    }
     let id = rand::random::<Id>().max(1);
     let (fast, input) = bounded(512);
     let (normal, data) = bounded(16);
@@ -360,7 +380,7 @@ pub fn connect(
     let tx_cipher = cipher.clone();
     thread::spawn(move || writer(output, tx_cipher, input, data, closed));
     events
-        .send(Event::Joined(id, name, screen, link.clone(), device))
+        .send(Event::Joined(id, name, desktop, link.clone(), device))
         .map_err(|_| "stopped")?;
     while !link.dead() {
         match receive(&mut stream, &cipher, &mut encrypted, &mut plain) {
@@ -406,6 +426,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn monitor_suffix_is_backward_compatible_and_checked_against_desktop_size() {
+        let size = Screen { w: 300, h: 200 };
+        let hello = Packet::Hello("PC".into(), size);
+        let encode = |monitors: &[Monitor]| {
+            postcard::to_allocvec(&(
+                (&hello, Platform::Windows, [1u8; 16]),
+                LAYOUT_SYNC | MONITORS,
+                monitors,
+            ))
+            .unwrap()
+        };
+        let left = Monitor {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 200,
+        };
+        let right = Monitor {
+            left: 100,
+            top: 20,
+            right: 300,
+            bottom: 120,
+        };
+        let bytes = encode(&[left, right]);
+        let decoded = decode_hello(&bytes).unwrap();
+        assert!(decoded.layout_sync);
+        assert_eq!(decoded.desktop.monitors, [left, right]);
+        assert_eq!(postcard::from_bytes::<Packet>(&bytes).unwrap(), hello);
+        assert!(decode_hello(&encode(&[left])).is_err());
+        assert!(decode_hello(&encode(&[left, Monitor { top: 120, ..right }])).is_err());
+        assert!(decode_hello(&encode(&[left; MAX_MONITORS + 1])).is_err());
+        assert!(decode_hello(&bytes[..bytes.len() - 1]).is_err());
+    }
+
     fn next(rx: &Receiver<Event>) -> Event {
         rx.recv_timeout(Duration::from_secs(5))
             .expect("timed out waiting for peer")
@@ -446,7 +501,21 @@ mod tests {
                     stop: Default::default(),
                 },
                 "客机".into(),
-                size,
+                Desktop::from_monitors(vec![
+                    Monitor {
+                        left: -640,
+                        top: -100,
+                        right: 0,
+                        bottom: 980,
+                    },
+                    Monitor {
+                        left: 0,
+                        top: 0,
+                        right: 1280,
+                        bottom: 720,
+                    },
+                ])
+                .unwrap(),
                 [2; 16],
                 b,
             )
@@ -459,6 +528,9 @@ mod tests {
             panic!()
         };
         assert_eq!(name, "客机");
+        assert_eq!(remote.size, size);
+        assert_eq!(remote.monitors.len(), 2);
+        assert_eq!(remote.entry(Direction::Down, 900), (900, 815));
         assert_eq!(tx.platform, Some(LOCAL_PLATFORM));
         assert!(tx.layout_sync && rx.layout_sync);
         let layout = ScreenLayout {

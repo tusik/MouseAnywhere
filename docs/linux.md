@@ -1,4 +1,4 @@
-# Linux 桌面试用
+# Linux 桌面使用说明
 
 在桌面终端运行 `echo "$XDG_SESSION_TYPE"` 查看当前会话。MouseAnywhere 自动选择 **X11（Xorg）** 或 **Wayland**。两种桌面都可以与 Windows、macOS 或其他 Linux 电脑配对。
 
@@ -13,15 +13,20 @@
 
 ## 启动
 
-在 Ubuntu 24.04 x86_64 上使用稳定版 Rust，在仓库根目录运行以下命令。安装系统依赖后，以当前桌面用户的身份运行应用。
+下载 [Linux x86_64 压缩包](https://github.com/tusik/MouseAnywhere/releases/latest/download/MouseAnywhere-Linux-x86_64.tar.gz)，在下载目录打开终端，以当前桌面用户的身份运行以下命令。
 
 ```sh
-sudo apt install build-essential pkg-config libx11-6 libxcursor1 libxi6 libxrandr2 libxkbcommon-x11-0 libgl1 libgl1-mesa-dri fonts-noto-cjk
-cargo build --release --locked
-./target/release/mouse-anywhere
+tar -xzf MouseAnywhere-Linux-x86_64.tar.gz
+./mouse-anywhere
 ```
 
-也可以在 GitHub Actions 的 **Linux X11 and Wayland** 成功构建中下载 `MouseAnywhere-Linux-x86_64`，解开 ZIP 后用 `tar -xzf MouseAnywhere-Linux-x86_64.tar.gz` 解包，再运行 `./mouse-anywhere`。
+发布包在 Ubuntu 24.04 x86_64 上构建。若缺少运行库或中文字体，可在 Ubuntu 上安装以下依赖。
+
+```sh
+sudo apt install libx11-6 libxcursor1 libxi6 libxrandr2 libxkbcommon-x11-0 libgl1 libgl1-mesa-dri fonts-noto-cjk
+```
+
+从源码构建时，另需安装稳定版 Rust、`build-essential` 和 `pkg-config`，然后在仓库根目录运行 `cargo build --release --locked`，启动 `./target/release/mouse-anywhere`。
 
 ## 连接和检查
 

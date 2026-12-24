@@ -1,5 +1,5 @@
 name: Linux X11 and Wayland
-on: [push, pull_request, workflow_dispatch]
+on: [workflow_call, workflow_dispatch]
 permissions:
   contents: read
 
@@ -19,6 +19,8 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
           rustup component add clippy rustfmt
+      - name: Sync package version
+        run: python3 scripts/package-version.py
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked

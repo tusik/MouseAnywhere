@@ -18,12 +18,12 @@ use std::{
 #[test]
 #[ignore = "requires isolated Xvfb"]
 fn xtest_focus_and_release() {
-    let size = session_screen(false).unwrap();
+    let desktop = session_screen(false).unwrap().into();
     let mut injector = Injector::default();
-    injector.apply(Packet::Focus(true), size);
-    injector.apply(Packet::Move(100, 200), size);
-    injector.apply(Packet::Button(0, true), size);
-    injector.apply(Packet::Key(0xa2, true), size);
+    injector.apply(Packet::Focus(true), &desktop);
+    injector.apply(Packet::Move(100, 200), &desktop);
+    injector.apply(Packet::Button(0, true), &desktop);
+    injector.apply(Packet::Key(0xa2, true), &desktop);
     RECEIVER.with(|cell| {
         let d = cell.get().unwrap();
         let pointer = || d.conn.query_pointer(d.root).unwrap().reply().unwrap();
@@ -32,8 +32,8 @@ fn xtest_focus_and_release() {
         assert!(p
             .mask
             .contains(x::KeyButMask::BUTTON1 | x::KeyButMask::CONTROL));
-        injector.apply(Packet::Focus(false), size);
-        injector.apply(Packet::Move(0, 0), size);
+        injector.apply(Packet::Focus(false), &desktop);
+        injector.apply(Packet::Move(0, 0), &desktop);
         let p = pointer();
         assert_eq!((p.root_x, p.root_y), (100, 200));
         assert!(!p

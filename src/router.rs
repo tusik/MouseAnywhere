@@ -1,3 +1,4 @@
+use crate::desktop::Desktop;
 use crate::wire::{Id, Link, Packet, Screen, LOCAL_PLATFORM};
 use std::{
     collections::HashSet,
@@ -79,7 +80,7 @@ impl Direction {
         incoming: Direction,
         (x, y): (i32, i32),
         from: Screen,
-        to: Screen,
+        to: &Desktop,
         range: EdgeRange,
     ) -> Option<(i32, i32)> {
         let (offset, span) = match self {
@@ -87,8 +88,8 @@ impl Direction {
             Self::Up | Self::Down => (x, from.w - 1),
         };
         let target = match incoming {
-            Self::Left | Self::Right => to.h - 1,
-            Self::Up | Self::Down => to.w - 1,
+            Self::Left | Self::Right => to.size.h - 1,
+            Self::Up | Self::Down => to.size.w - 1,
         };
         if !range.pixels(span).contains(&offset) {
             return None;
@@ -98,12 +99,7 @@ impl Direction {
         // Pixel rounding on different displays must not put the cursor outside the return area.
         let bounds = range.pixels(target);
         let mapped = mapped.clamp(*bounds.start(), *bounds.end());
-        Some(match incoming {
-            Self::Left => (4, mapped),
-            Self::Right => (to.w - 5, mapped),
-            Self::Up => (mapped, 4),
-            Self::Down => (mapped, to.h - 5),
-        })
+        Some(to.entry(incoming, mapped))
     }
 }
 
@@ -199,7 +195,7 @@ struct Device {
     id: Id,
     identity: String,
     cell: Cell,
-    screen: Screen,
+    desktop: Desktop,
     link: Option<Link>,
 }
 
@@ -220,13 +216,15 @@ pub struct Router {
 }
 
 impl Router {
-    pub fn new(screen: Screen) -> Self {
+    pub fn new(desktop: impl Into<Desktop>) -> Self {
+        let desktop = desktop.into();
+        let pos = desktop.center();
         Self {
             devices: vec![Device {
                 id: LOCAL,
                 identity: String::new(),
                 cell: (0, 0),
-                screen,
+                desktop,
                 link: None,
             }],
             rules: EdgeRules::default(),
@@ -236,7 +234,7 @@ impl Router {
             hotkeys: true,
             adapt_shortcuts: true,
             swap_modifiers: false,
-            pos: (screen.w / 2, screen.h / 2),
+            pos,
             last_switch: None,
             local_keys: HashSet::new(),
             hot: HashSet::new(),
@@ -325,7 +323,7 @@ impl Router {
         }
         reached
     }
-    pub fn add(&mut self, id: Id, identity: String, screen: Screen, link: Link) {
+    pub fn add(&mut self, id: Id, identity: String, desktop: impl Into<Desktop>, link: Link) {
         let mut cell = self.devices[0].cell;
         while self.devices.iter().any(|d| d.cell == cell) {
             cell = Direction::Right.adjacent(cell);
@@ -334,7 +332,7 @@ impl Router {
             id,
             identity,
             cell,
-            screen,
+            desktop: desktop.into(),
             link: Some(link),
         });
     }
@@ -428,9 +426,9 @@ impl Router {
         }
         self.transmit(Packet::Focus(false));
         self.active = LOCAL;
-        let screen = self.devices[self.index()].screen;
-        self.pos = (screen.w / 2, screen.h / 2);
-        self.warp = Some(self.pos);
+        let local = &self.devices[self.index()].desktop;
+        self.pos = local.center();
+        self.warp = Some(local.native(self.pos));
         self.last_switch = Some(Instant::now());
     }
     fn switch(&mut self, dir: Direction, range: EdgeRange) -> bool {
@@ -441,8 +439,8 @@ impl Router {
         let Some(entry) = dir.entry(
             incoming,
             self.pos,
-            self.devices[i].screen,
-            next.screen,
+            self.devices[i].desktop.size,
+            &next.desktop,
             range,
         ) else {
             return false;
@@ -463,8 +461,8 @@ impl Router {
         self.last_switch = Some(Instant::now());
         if self.remote() {
             if self.devices[i].id == LOCAL {
-                let local = self.devices[i].screen;
-                self.warp = Some((local.w / 2, local.h / 2));
+                let local = &self.devices[i].desktop;
+                self.warp = Some(local.native(local.center()));
             }
             if !self.transmit(Packet::Focus(true))
                 || !self.transmit(Packet::Move(self.pos.0, self.pos.1))
@@ -472,7 +470,7 @@ impl Router {
                 self.home();
             }
         } else {
-            self.warp = Some(self.pos);
+            self.warp = Some(self.devices[0].desktop.native(self.pos));
         }
         true
     }
@@ -480,13 +478,13 @@ impl Router {
     // Local events use desktop coordinates. Remote movement uses the delta from the pinned pointer.
     pub fn motion(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> bool {
         let remote = self.remote();
-        let size = self.devices[self.index()].screen;
-        let (nx, ny) = if remote {
+        let desktop = &self.devices[self.index()].desktop;
+        let proposed = if remote {
             (self.pos.0.saturating_add(dx), self.pos.1.saturating_add(dy))
         } else {
-            (x, y)
+            desktop.relative((x, y))
         };
-        self.pos = (nx.clamp(0, size.w - 1), ny.clamp(0, size.h - 1));
+        self.pos = desktop.motion(self.pos, proposed);
         let ready = self
             .last_switch
             .is_none_or(|t| t.elapsed() >= Duration::from_millis(180));
@@ -494,14 +492,15 @@ impl Router {
             use Direction::*;
             let horizontal = if dx < 0 { Left } else { Right };
             let vertical = if dy < 0 { Up } else { Down };
+            // The next pixel across a shared seam still belongs to this computer.
             let mut edges = [
                 (
                     horizontal,
-                    (nx <= 0 && dx < 0) || (nx >= size.w - 1 && dx > 0),
+                    dx != 0 && !desktop.contains(horizontal.adjacent(self.pos)),
                 ),
                 (
                     vertical,
-                    (ny <= 0 && dy < 0) || (ny >= size.h - 1 && dy > 0),
+                    dy != 0 && !desktop.contains(vertical.adjacent(self.pos)),
                 ),
             ];
             // At a corner prefer the stronger movement, then try the other edge.
@@ -578,7 +577,11 @@ mod tests {
     use crossbeam_channel::unbounded;
     use std::sync::atomic::AtomicBool;
 
-    fn add_peer(r: &mut Router, id: Id, screen: Screen) -> crossbeam_channel::Receiver<Packet> {
+    fn add_peer(
+        r: &mut Router,
+        id: Id,
+        screen: impl Into<Desktop>,
+    ) -> crossbeam_channel::Receiver<Packet> {
         let (tx, rx) = unbounded();
         r.add(
             id,
@@ -606,6 +609,86 @@ mod tests {
             device: device.into(),
             side,
         }
+    }
+
+    // Portrait display left of (and extending above and below) the primary.
+    fn stepped_desktop() -> Desktop {
+        use crate::desktop::Monitor;
+        Desktop::from_monitors(vec![
+            Monitor {
+                left: -100,
+                top: -20,
+                right: 0,
+                bottom: 180,
+            },
+            Monitor {
+                left: 0,
+                top: 0,
+                right: 200,
+                bottom: 100,
+            },
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn only_the_actual_bottom_of_each_monitor_switches_and_maps_back() {
+        let mut r = Router::new(stepped_desktop());
+        let rx = add_peer(&mut r, 1, Screen { w: 300, h: 200 });
+        r.place(1, LOCAL, Direction::Down);
+        for y in [99, 100, 150, 178] {
+            assert!(!r.motion(-50, y, 0, 1));
+        }
+        for (x, bottom) in [(-50, 179), (50, 99)] {
+            r.last_switch = None;
+            assert!(r.motion(x, bottom, 0, 1));
+            assert_eq!(r.warp.take(), Some((100, 50)));
+            assert_eq!(rx.try_recv(), Ok(Packet::Focus(true)));
+            assert_eq!(rx.try_recv(), Ok(Packet::Move(x + 100, 4)));
+            r.last_switch = None;
+            r.motion(0, 0, 0, -8);
+            assert_eq!(rx.try_recv(), Ok(Packet::Focus(false)));
+            assert_eq!(r.warp.take(), Some((x, bottom - 4)));
+        }
+    }
+
+    #[test]
+    fn shared_seam_is_local_and_range_spans_the_whole_desktop() {
+        let mut r = Router::new(stepped_desktop());
+        let _right = add_peer(&mut r, 1, Screen { w: 300, h: 200 });
+        let _left = add_peer(&mut r, 2, Screen { w: 300, h: 200 });
+        r.place(2, LOCAL, Direction::Left);
+        assert!(!r.motion(-1, 50, 1, 0));
+        assert!(!r.motion(0, 50, -1, 0));
+        assert!(r.motion(-1, 120, 1, 0)); // exposed part of the same side
+        r.home();
+        r.last_switch = None;
+        r.place(1, LOCAL, Direction::Down);
+        r.edge_range = EdgeRange { start: 25, end: 75 };
+        assert!(!r.motion(-26, 179, 0, 1));
+        assert!(!r.motion(125, 99, 0, 1));
+        assert!(r.motion(-25, 179, 0, 1));
+    }
+
+    #[test]
+    fn remote_deltas_cross_the_seam_but_stop_at_the_shorter_bottom() {
+        let mut r = Router::new(Screen { w: 300, h: 200 });
+        let rx = add_peer(&mut r, 1, stepped_desktop());
+        r.place(1, LOCAL, Direction::Down);
+        assert!(r.motion(50, 199, 0, 1));
+        assert_eq!(rx.try_iter().last(), Some(Packet::Move(50, 4)));
+        r.last_switch = None;
+        r.motion(0, 0, 0, 146);
+        assert_eq!(rx.try_recv(), Ok(Packet::Move(50, 150)));
+        r.motion(0, 0, 100, 0);
+        assert_eq!(rx.try_recv(), Ok(Packet::Move(99, 150)));
+        r.motion(0, 0, 51, -60);
+        assert_eq!(rx.try_recv(), Ok(Packet::Move(150, 90)));
+        r.motion(0, 0, 0, 50);
+        assert_eq!(rx.try_recv(), Ok(Packet::Move(150, 119)));
+        r.motion(0, 0, 0, -100);
+        assert_eq!(r.active, LOCAL);
+        assert_eq!(r.warp, Some((150, 195)));
     }
 
     #[test]

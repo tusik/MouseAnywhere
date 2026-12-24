@@ -2,11 +2,12 @@ use crate::i18n::Message;
 use crate::wire::pairing::{Auth, Hub, Method};
 use crate::{
     clipboard::{Change, Clipboard, FileSync},
+    desktop::Desktop,
     platform::{self, Injector},
     router::{Axis, Cell, Direction, EdgeRange, EdgeRules, Router, Shared, LOCAL},
     settings::SharedPositions,
     transfer::{Progress, Transfer},
-    wire::{self, DeviceId, Event, Id, Key, Link, Packet, Screen, ScreenLayout, MAX_TEXT},
+    wire::{self, DeviceId, Event, Id, Key, Link, Packet, ScreenLayout, MAX_TEXT},
 };
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use std::{
@@ -160,7 +161,7 @@ impl Drop for Peer {
     }
 }
 
-fn dial(addr: SocketAddr, config: &Config, size: Screen, tx: Sender<Event>, auth: Auth) {
+fn dial(addr: SocketAddr, config: &Config, desktop: Desktop, tx: Sender<Event>, auth: Auth) {
     let (name, device) = (config.name.clone(), config.device);
     let error = match auth.method {
         Method::Manual => Message::PairFailed,
@@ -172,7 +173,7 @@ fn dial(addr: SocketAddr, config: &Config, size: Screen, tx: Sender<Event>, auth
             let _ = tx.send(Event::Failed(Message::ConnectFailed));
             return;
         };
-        if wire::connect(s, auth, name, size, device, tx.clone()).is_err() {
+        if wire::connect(s, auth, name, desktop, device, tx.clone()).is_err() {
             let _ = tx.send(Event::Failed(error));
         }
     });
@@ -181,7 +182,7 @@ fn dial(addr: SocketAddr, config: &Config, size: Screen, tx: Sender<Event>, auth
 fn accept(
     listener: &TcpListener,
     config: &Config,
-    size: Screen,
+    size: wire::Screen,
     tx: &Sender<Event>,
     count: &Arc<AtomicUsize>,
     auth: &Auth,
@@ -211,7 +212,7 @@ struct Runtime {
     positions: SharedPositions,
     router: Shared,
     injector: Injector,
-    size: Screen,
+    desktop: Desktop,
     host: bool,
     clip: Option<Clipboard>,
     text_enabled: bool,
@@ -222,7 +223,7 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn join_layout(&self, id: Id, size: Screen) {
+    fn join_layout(&self, id: Id, desktop: Desktop) {
         let peer = &self.peers[&id];
         let mut saved = self.positions.lock().unwrap();
         if !saved.contains_key(&peer.identity) {
@@ -239,7 +240,7 @@ impl Runtime {
             .collect();
         drop(saved);
         let mut router = self.router.lock().unwrap();
-        router.add(id, peer.identity.clone(), size, peer.link.clone());
+        router.add(id, peer.identity.clone(), desktop, peer.link.clone());
         router.restore(&online);
     }
 
@@ -383,7 +384,7 @@ impl Runtime {
     fn event(&mut self, event: Event) -> Result<(), Message> {
         match event {
             Event::Failed(msg) => return Err(msg),
-            Event::Joined(id, name, size, link, device) => {
+            Event::Joined(id, name, desktop, link, device) => {
                 if self.peers.contains_key(&id) || (!self.host && !self.peers.is_empty()) {
                     link.close();
                     return Ok(());
@@ -412,7 +413,7 @@ impl Runtime {
                     },
                 );
                 if self.host {
-                    self.join_layout(id, size);
+                    self.join_layout(id, desktop);
                 }
                 self.announce_files();
             }
@@ -482,7 +483,7 @@ impl Runtime {
                         if self.files.receiving() && self.injector.is_paste(&packet) {
                             return Ok(());
                         }
-                        self.injector.apply(packet, self.size);
+                        self.injector.apply(packet, &self.desktop);
                     }
                     p => peer.transfer.receive(p, &peer.link),
                 }
@@ -604,18 +605,18 @@ fn run(
 ) -> Result<(), Message> {
     let host = config.host.is_none();
     #[cfg(target_os = "linux")]
-    let (injector, size) = if platform::is_wayland() {
+    let (injector, desktop): (_, Desktop) = if platform::is_wayland() {
         view.lock().unwrap().status = Message::WaylandPrompt;
         let (backend, size) = platform::Wayland::open(host, stop)?;
         let mut injector = Injector::default();
         injector.wayland = Some(Box::new(backend));
-        (injector, size)
+        (injector, size.into())
     } else {
-        (Injector::default(), platform::session_screen(host)?)
+        (Injector::default(), platform::session_screen(host)?.into())
     };
     #[cfg(not(target_os = "linux"))]
-    let (injector, size) = (Injector::default(), platform::session_screen(host)?);
-    let router = Arc::new(Mutex::new(Router::new(size)));
+    let (injector, desktop) = (Injector::default(), platform::session_desktop(host)?);
+    let router = Arc::new(Mutex::new(Router::new(desktop.clone())));
     router.lock().unwrap().set_edges(config.edges.clone());
     let (tx, rx) = bounded(1024);
     let mut runtime = Runtime {
@@ -624,7 +625,7 @@ fn run(
         positions: config.positions.clone(),
         router: router.clone(),
         injector,
-        size,
+        desktop,
         host,
         clip: None,
         text_enabled: false,
@@ -642,7 +643,13 @@ fn run(
         stop: stop.clone(),
     };
     let listener = if let Some(addr) = config.host {
-        dial(addr, &config, size, tx.clone(), auth.clone());
+        dial(
+            addr,
+            &config,
+            runtime.desktop.clone(),
+            tx.clone(),
+            auth.clone(),
+        );
         None
     } else {
         let socket = TcpListener::bind(("0.0.0.0", PORT))
@@ -674,7 +681,7 @@ fn run(
             w.pump(&runtime.router)?;
         }
         if let Some(socket) = &listener {
-            accept(socket, &config, size, &tx, &sessions, &auth);
+            accept(socket, &config, runtime.desktop.size, &tx, &sessions, &auth);
         }
         for cmd in commands.try_iter() {
             runtime.command(cmd);
@@ -715,14 +722,14 @@ fn run(
 mod tests {
     use super::*;
     fn controller() -> Runtime {
-        let size = Screen { w: 800, h: 600 };
+        let size = wire::Screen { w: 800, h: 600 };
         Runtime {
             default_side: Direction::Right,
             peers: HashMap::new(),
             positions: Default::default(),
             router: Arc::new(Mutex::new(Router::new(size))),
             injector: Injector::default(),
-            size,
+            desktop: size.into(),
             host: true,
             clip: None,
             text_enabled: false,
@@ -742,8 +749,14 @@ mod tests {
             normal: tx,
             closed: Arc::new(AtomicBool::new(false)),
         };
-        app.event(Event::Joined(id, name.into(), app.size, link, device))
-            .unwrap();
+        app.event(Event::Joined(
+            id,
+            name.into(),
+            app.desktop.clone(),
+            link,
+            device,
+        ))
+        .unwrap();
         rx
     }
 
@@ -979,8 +992,14 @@ mod tests {
             )
         };
         let (link, rx) = peer();
-        app.event(Event::Joined(1, "Mac".into(), app.size, link, None))
-            .unwrap();
+        app.event(Event::Joined(
+            1,
+            "Mac".into(),
+            app.desktop.clone(),
+            link,
+            None,
+        ))
+        .unwrap();
         assert_eq!(rx.try_recv().unwrap(), Packet::ClipboardEnabled(false));
         assert_eq!(rx.try_recv().unwrap(), Packet::FileSync(false));
         app.event(Event::Message(1, Packet::FileSync(true)))
@@ -991,8 +1010,14 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), Packet::FileSync(true));
         assert_eq!(app.file_peer(), Some(1));
         let (other, _rx) = peer();
-        app.event(Event::Joined(2, "other".into(), app.size, other, None))
-            .unwrap();
+        app.event(Event::Joined(
+            2,
+            "other".into(),
+            app.desktop.clone(),
+            other,
+            None,
+        ))
+        .unwrap();
         assert_eq!(app.file_peer(), None);
         assert_eq!(rx.try_recv().unwrap(), Packet::FileSync(false));
         app.event(Event::Left(2)).unwrap();

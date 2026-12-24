@@ -1,5 +1,6 @@
 use crate::i18n::Message;
 use crate::{
+    desktop::{Desktop, Monitor},
     router::Shared,
     wire::{Packet, Screen},
 };
@@ -14,7 +15,8 @@ use std::{
     },
 };
 use windows_sys::Win32::{
-    Foundation::{LPARAM, LRESULT, POINT, WPARAM},
+    Foundation::{BOOL, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
     System::{
         LibraryLoader::GetModuleHandleW,
         Power::{SetThreadExecutionState, ES_DISPLAY_REQUIRED},
@@ -32,13 +34,37 @@ impl DisplayWake {
     }
 }
 
-pub fn screen() -> Screen {
+pub(super) fn desktop() -> Desktop {
+    unsafe extern "system" fn collect(_: HMONITOR, _: HDC, rect: *mut RECT, data: LPARAM) -> BOOL {
+        let monitors = &mut *(data as *mut Vec<Monitor>);
+        let r = &*rect;
+        monitors.push(Monitor {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        });
+        1
+    }
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let mut monitors = Vec::new();
+        if EnumDisplayMonitors(
+            null_mut(),
+            std::ptr::null(),
+            Some(collect),
+            std::ptr::addr_of_mut!(monitors) as LPARAM,
+        ) != 0
+        {
+            if let Some(desktop) = Desktop::from_monitors(monitors) {
+                return desktop;
+            }
+        }
         Screen {
             w: GetSystemMetrics(SM_CXSCREEN),
             h: GetSystemMetrics(SM_CYSCREEN),
         }
+        .into()
     }
 }
 pub fn check_receiver_access() -> Result<(), Message> {
@@ -123,7 +149,7 @@ unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
 // Keep the two low-level hooks on a dedicated message thread. Never do network I/O here.
 pub fn capture(router: Shared, stop: Arc<AtomicBool>) -> Result<(), Message> {
     unsafe {
-        screen();
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         ROUTE.set(Some(router));
         let module = GetModuleHandleW(null_mut());
         let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0);

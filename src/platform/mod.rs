@@ -1,4 +1,4 @@
-use crate::wire::{Packet, Screen};
+use crate::{desktop::Desktop, wire::Packet};
 use std::collections::HashSet;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -14,11 +14,11 @@ mod mac;
 pub use mac::*;
 
 #[cfg(not(target_os = "linux"))]
-pub fn session_screen(host: bool) -> Result<Screen, crate::i18n::Message> {
+pub fn session_desktop(host: bool) -> Result<Desktop, crate::i18n::Message> {
     if !host {
         check_receiver_access()?;
     }
-    Ok(screen())
+    Ok(desktop())
 }
 
 #[derive(Default)]
@@ -48,7 +48,7 @@ impl Injector {
         self.focused = active;
         entering
     }
-    pub fn apply(&mut self, p: Packet, size: Screen) {
+    pub fn apply(&mut self, p: Packet, desktop: &Desktop) {
         if let Packet::Focus(active) = p {
             let entering = self.set_focus(active);
             #[cfg(target_os = "linux")]
@@ -86,7 +86,7 @@ impl Injector {
                 y.clamp(-12000, 12000),
             )),
             Packet::Move(x, y) => {
-                self.pos = (x.clamp(0, size.w - 1), y.clamp(0, size.h - 1));
+                self.pos = desktop.native(desktop.motion(desktop.relative(self.pos), (x, y)));
                 self.emit(Packet::Move(self.pos.0, self.pos.1));
             }
             _ => (),

@@ -1,5 +1,6 @@
 use crate::i18n::Message;
 use crate::{
+    desktop::{Desktop, Monitor},
     router::Shared,
     wire::{Packet, Screen},
 };
@@ -69,6 +70,7 @@ extern "C" {
     fn CGRequestPostEventAccess() -> bool;
     fn CGPreflightListenEventAccess() -> bool;
     fn CGRequestListenEventAccess() -> bool;
+    fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> Rect;
     fn CGWarpMouseCursorPosition(pt: Point) -> i32;
@@ -129,12 +131,32 @@ fn flags(k: u16) -> u64 {
         _ => 0,
     }
 }
-pub fn screen() -> Screen {
+pub(super) fn desktop() -> Desktop {
+    let mut ids = [0; 64];
+    let mut count = 0;
+    if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } == 0 {
+        let monitors = ids[..count as usize]
+            .iter()
+            .map(|&id| {
+                let r = unsafe { CGDisplayBounds(id) };
+                Monitor {
+                    left: r.origin.x as i32,
+                    top: r.origin.y as i32,
+                    right: (r.origin.x + r.width) as i32,
+                    bottom: (r.origin.y + r.height) as i32,
+                }
+            })
+            .collect();
+        if let Some(desktop) = Desktop::from_monitors(monitors) {
+            return desktop;
+        }
+    }
     let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
     Screen {
         w: bounds.width as i32,
         h: bounds.height as i32,
     }
+    .into()
 }
 pub fn clipboard_revision() -> u64 {
     objc2::rc::autoreleasepool(|_| {
@@ -310,7 +332,7 @@ unsafe extern "C" fn callback(_: Ref, kind: u32, event: Ref, user: Ref) -> Ref {
     let block = match kind {
         5..=7 | 27 => {
             let p = CGEventGetLocation(event);
-            r.motion(p.x as i32, p.y as i32, field(4), field(5))
+            r.motion(p.x.floor() as i32, p.y.floor() as i32, field(4), field(5))
         }
         1..=4 | 25 | 26 => {
             let b = field(3);

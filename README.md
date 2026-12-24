@@ -5,12 +5,13 @@
 <p align="center">
   <a href="https://github.com/tusik/MouseAnywhere/releases/latest/download/mouse-anywhere.exe"><strong>下载 Windows 版</strong></a>　·　
   <a href="https://github.com/tusik/MouseAnywhere/releases/latest/download/MouseAnywhere-macOS.dmg"><strong>下载 macOS 版</strong></a>　·　
+  <a href="https://github.com/tusik/MouseAnywhere/releases/latest/download/MouseAnywhere-Linux-x86_64.tar.gz"><strong>下载 Linux 版</strong></a>　·　
   <a href="https://github.com/tusik/MouseAnywhere/releases">所有版本</a>
 </p>
 
 <p align="center">
   <a href="https://github.com/tusik/MouseAnywhere/releases/latest"><img src="https://img.shields.io/github/v/release/tusik/MouseAnywhere?label=version&amp;labelColor=1d211c&amp;color=bdee63" alt="MouseAnywhere 最新版本"></a>
-  <a href="https://github.com/tusik/MouseAnywhere/actions/workflows/build.yml"><img src="https://github.com/tusik/MouseAnywhere/actions/workflows/build.yml/badge.svg?branch=master" alt="Windows 与 macOS 构建状态"></a>
+  <a href="https://github.com/tusik/MouseAnywhere/actions/workflows/build.yml"><img src="https://github.com/tusik/MouseAnywhere/actions/workflows/build.yml/badge.svg?branch=master" alt="Windows、macOS 和 Linux 构建状态"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-bdee63?labelColor=1d211c" alt="MIT License"></a>
 </p>
 
@@ -24,9 +25,11 @@
 
 ## 快速开始
 
-连接键鼠的电脑叫**主控机**，由它控制的电脑叫**接收机**。Windows 和 Mac 都能当主控机，最多同时连接 8 台接收机。
+连接键鼠的电脑叫**主控机**，由它控制的电脑叫**接收机**。Windows、macOS 和 Linux 都能当主控机，最多同时连接 8 台接收机。
 
 请在主控机和接收机上都安装[最新正式版](https://github.com/tusik/MouseAnywhere/releases/latest)。连接后，接收机会同步显示主控机上的屏幕排列、穿屏边缘和当前控制的屏幕。
+
+[v0.2.2](docs/releases/v0.2.2.md) 新增 Linux x86_64 下载包，并修复 Windows 和 macOS 上高低错落的多块显示器提前触发穿屏的问题。
 
 从 [v0.2.1](docs/releases/v0.2.1.md) 起，关闭窗口后默认[在后台运行](docs/usage.md#后台运行)。接收机保持连接时，鼠标穿屏切入会自动请求亮屏。
 
@@ -34,7 +37,7 @@
 
 - **Windows**　直接运行 `mouse-anywhere.exe`。如果防火墙弹出提示，只允许可信的专用网络。
 - **macOS**　打开 `MouseAnywhere-macOS.dmg`，将左侧的 MouseAnywhere 拖到右侧的「应用程序」文件夹。复制完成后推出镜像，从「应用程序」启动。旧版本提供 ZIP，解压后同样将应用拖到「应用程序」。
-- **Linux（实验性）**　开发分支支持 X11 和具备桌面门户的 Wayland 主控与接收模式，尚未发布正式安装包。参见 [Linux 构建和试用说明](docs/linux.md)。
+- **Linux x86_64**　在下载目录运行 `tar -xzf MouseAnywhere-Linux-x86_64.tar.gz`，再运行 `./mouse-anywhere`。支持 X11 和具备相应桌面门户的 Wayland，详见 [Linux 桌面使用说明](docs/linux.md)。
 
 首次在 Mac 上使用时，先在主页选择角色。若右上角出现 **设置权限**，点击进入。接收机只需开启 **键鼠控制**，主控机还会检查 **输入监控**。点击 **去开启** 可进入对应的系统设置，返回应用时会自动复查。[查看 macOS 授权步骤](docs/usage.md#首次运行需要哪些权限)。当前发布包使用临时签名，未经 Apple 公证。
 
