@@ -178,7 +178,13 @@ impl Desktop {
             if self.window.is_none() {
                 self.show(events, None);
             }
-        } else if self.window.is_none() {
+        } else if let Some(main) = &self.window {
+            if let Some(Ok(browser)) = &mut self.app.discovery {
+                if browser.refresh(self.app.prefs.device) {
+                    main.window.request_redraw();
+                }
+            }
+        } else {
             let (running, view) = self.app.refresh_session();
             self.app.save_settings();
             if self.app.refresh_tray(running, &view, true) {

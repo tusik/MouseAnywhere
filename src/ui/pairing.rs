@@ -1,5 +1,15 @@
 use super::*;
 
+// Discovery can wait indefinitely. An animated spinner repaints the whole window
+// every frame, even if there are no new announcements.
+fn discovery_status(ui: &mut Ui, message: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
+    ui.painter()
+        .circle_stroke(rect.center(), 7., Stroke::new(1.5f32, CONNECTION));
+    ui.painter().circle_filled(rect.center(), 3., ACCENT);
+    note(ui, message);
+}
+
 impl App {
     pub(super) fn update_discovery(&mut self, running: bool, view: &View) {
         let host = self.prefs.host;
@@ -48,8 +58,7 @@ impl App {
             );
         } else if view.peers.len() < 2 {
             ui.horizontal(|ui| {
-                ui.spinner();
-                note(
+                discovery_status(
                     ui,
                     lang.text("等待附近的电脑加入…", "Waiting for nearby computers…"),
                 );
@@ -109,8 +118,7 @@ impl App {
                     lang.text("无法搜索，请手动连接", "Discovery unavailable"),
                 );
             } else if hosts.iter().all(|h| !h.3) {
-                ui.spinner();
-                note(
+                discovery_status(
                     ui,
                     lang.text("正在搜索附近的主控机…", "Searching for hosts…"),
                 );
@@ -120,6 +128,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if inline_action(ui, lang.text("刷新", "Refresh")).clicked() {
                     self.discovery = None;
+                    ui.ctx().request_repaint();
                 }
             });
         });
@@ -349,5 +358,31 @@ impl App {
         if modal.should_close() || left == 0 {
             self.hub.decide(&prompt, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiting_for_discovery_does_not_animate() {
+        let ctx = Context::default();
+        theme::apply(&ctx);
+        let frame = || {
+            ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| discovery_status(ui, "Searching for hosts…"));
+                });
+            })
+        };
+        // Let egui settle its initial layout and fonts.
+        for _ in 0..3 {
+            let _ = frame();
+        }
+        assert_eq!(
+            frame().viewport_output[&ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
     }
 }

@@ -503,6 +503,7 @@ impl App {
             (Some(SocketAddr::new(IpAddr::V4(addr), PORT)), key)
         };
         self.save_settings();
+        self.discovery = None;
         self.session = Some(Session::launch(Config {
             method,
             startup,
@@ -1741,7 +1742,6 @@ impl App {
         {
             self.navigate(Page::Home);
         }
-        ctx.request_repaint_after(Duration::from_millis(if running { 100 } else { 500 }));
         CentralPanel::default()
             .frame(
                 Frame::new()
@@ -1795,6 +1795,18 @@ impl App {
         }
         if self.last_save.elapsed() >= Duration::from_millis(350) {
             self.save_settings();
+        }
+
+        // The desktop loop polls discovery without painting. Keep the timer
+        // during transitions and until deferred settings changes are saved.
+        let idle_search = self.page == Page::Home
+            && !self.prefs.host
+            && self.manual.is_none()
+            && !running
+            && matches!(self.discovery, Some(Ok(_)))
+            && self.saved.as_ref() == Some(&self.prefs);
+        if !idle_search {
+            ctx.request_repaint_after(Duration::from_millis(if running { 100 } else { 500 }));
         }
     }
 }

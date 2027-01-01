@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, net::Ipv4Addr};
 const PAIR_VERSION: &str = "3";
 const SERVICE: &str = "_mouseanywhere._tcp.local.";
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Host {
     pub name: String,
     pub device: DeviceId,
@@ -58,12 +58,24 @@ impl Discovery {
         Ok(service)
     }
 
-    pub fn refresh(&mut self, local: DeviceId) {
-        let Some(events) = &self.events else { return };
-        for event in events.try_iter().take(128) {
+    /// Drain pending announcements and report changes to the visible host list.
+    pub fn refresh(&mut self, local: DeviceId) -> bool {
+        let Some(events) = &self.events else {
+            return false;
+        };
+        Self::update_hosts(&mut self.hosts, local, events.try_iter().take(128))
+    }
+
+    fn update_hosts(
+        hosts: &mut BTreeMap<String, Host>,
+        local: DeviceId,
+        events: impl IntoIterator<Item = ServiceEvent>,
+    ) -> bool {
+        let mut changed = false;
+        for event in events {
             match event {
                 ServiceEvent::ServiceRemoved(_, fullname) => {
-                    self.hosts.remove(&fullname);
+                    changed |= hosts.remove(&fullname).is_some();
                 }
                 ServiceEvent::ServiceResolved(info) => {
                     if info.get_port() != PORT
@@ -99,20 +111,22 @@ impl Discovery {
                         continue;
                     };
                     let fullname = info.get_fullname().to_owned();
-                    if self.hosts.len() < 64 || self.hosts.contains_key(&fullname) {
-                        self.hosts.insert(
-                            fullname,
-                            Host {
-                                name: name.into(),
-                                device,
-                                ip,
-                            },
-                        );
+                    if hosts.len() < 64 || hosts.contains_key(&fullname) {
+                        let host = Host {
+                            name: name.into(),
+                            device,
+                            ip,
+                        };
+                        if hosts.get(&fullname) != Some(&host) {
+                            hosts.insert(fullname, host);
+                            changed = true;
+                        }
                     }
                 }
                 _ => {}
             }
         }
+        changed
     }
 
     pub fn hosts(&self) -> impl Iterator<Item = &Host> {
@@ -133,6 +147,27 @@ impl Drop for Discovery {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn notify_only_when_the_host_list_changes() {
+        let mut hosts = BTreeMap::new();
+        let id = hex::encode([1; 16]);
+        let resolved = |ip: &str| {
+            let props = [("id", id.as_str()), ("name", "Host"), ("v", PAIR_VERSION)];
+            let info = ServiceInfo::new(SERVICE, &id, "host.local.", ip, PORT, &props[..]).unwrap();
+            ServiceEvent::ServiceResolved(Box::new(info.as_resolved_service()))
+        };
+        let update =
+            |hosts: &mut BTreeMap<_, _>, event| Discovery::update_hosts(hosts, [0; 16], [event]);
+        assert!(update(&mut hosts, resolved("192.0.2.1")));
+        assert!(!update(&mut hosts, resolved("192.0.2.1")));
+        assert!(update(&mut hosts, resolved("192.0.2.2")));
+        let fullname = hosts.keys().next().unwrap().clone();
+        let removed = || ServiceEvent::ServiceRemoved(SERVICE.into(), fullname.clone());
+        assert!(update(&mut hosts, removed()));
+        assert!(!update(&mut hosts, removed()));
+        assert!(hosts.is_empty());
+    }
 
     #[test]
     #[ignore = "requires multicast on a LAN interface"]
