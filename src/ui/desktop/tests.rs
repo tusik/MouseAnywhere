@@ -61,7 +61,11 @@ fn private_bus_tray_lifecycle() -> Result<()> {
     let mut desktop = Desktop::new(
         &events,
         ViewportBuilder::default().with_inner_size([958., 406.]),
+        true,
     );
+    desktop.app.prefs.close_to_tray = false;
+    pump_until(&mut events, &mut desktop, |d| d.initial_login.is_none());
+    assert!(desktop.window.is_none());
     let service = rx.recv_timeout(Duration::from_secs(3))?;
     let menu = block_on(zbus::Proxy::new(
         &bus,
@@ -81,9 +85,9 @@ fn private_bus_tray_lifecycle() -> Result<()> {
             .as_ref()
             .is_some_and(|w| w.gui.egui_ctx.cumulative_pass_nr() > 0)
     };
+    click(2); // First Show after login creates the window.
     pump_until(&mut events, &mut desktop, painted);
     let device = desktop.app.prefs.device;
-    desktop.app.prefs.close_to_tray = false;
     assert!(!desktop.close_to_tray());
     desktop.app.prefs.close_to_tray = true;
     for from_icon in [true, false] {

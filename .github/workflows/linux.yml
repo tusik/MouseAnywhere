@@ -5,7 +5,16 @@ permissions:
 
 jobs:
   linux:
-    runs-on: ubuntu-24.04
+    name: Linux ${{ matrix.arch }} (X11 and Wayland)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
       XDG_SESSION_TYPE: x11
@@ -14,6 +23,7 @@ jobs:
         with:
           persist-credentials: false
       - run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
           sudo apt-get update
           sudo apt-get install -y xvfb xauth libxkbcommon-x11-0 libgl1-mesa-dri x11-utils dbus-daemon weston
           rustup update stable --no-self-update
@@ -90,9 +100,9 @@ jobs:
             sleep 0.25
           done
           exit 1
-      - run: tar -C target/release -czf MouseAnywhere-Linux-x86_64.tar.gz mouse-anywhere
+      - run: tar -C target/release -czf MouseAnywhere-Linux-${{ matrix.arch }}.tar.gz mouse-anywhere
       - uses: actions/upload-artifact@v4
         with:
-          name: MouseAnywhere-Linux-x86_64
-          path: MouseAnywhere-Linux-x86_64.tar.gz
+          name: MouseAnywhere-Linux-${{ matrix.arch }}
+          path: MouseAnywhere-Linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error

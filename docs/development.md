@@ -22,7 +22,30 @@ sh scripts/package-macos.sh
 
 本地验收时，打开 DMG，将左侧的 MouseAnywhere 拖到右侧的「应用程序」文件夹。复制完成后推出镜像，从「应用程序」启动。升级前请先退出旧版。
 
-Linux x86_64 的构建依赖和桌面测试步骤见 [Linux 桌面使用说明](linux.md)。
+Linux x86_64 和 ARM64 的构建依赖和桌面测试步骤见 [Linux 桌面使用说明](linux.md)。
+
+### 自动构建与发布包
+
+[桌面工作流](../.github/workflows/build.yml) 在推送、拉取请求和手动触发时运行。六个目标分别编译并运行测试。[Linux 工作流](../.github/workflows/linux.yml) 在两个架构上都验证 X11 和 Wayland。
+
+| 系统 | 架构 | Release 附件 |
+| --- | --- | --- |
+| Windows | x64 | `mouse-anywhere.exe` |
+| Windows | ARM64 | `mouse-anywhere-arm64.exe` |
+| macOS | Apple Silicon 和 Intel | `MouseAnywhere-macOS.dmg` |
+| Linux | x86_64 | `MouseAnywhere-Linux-x86_64.tar.gz` |
+| Linux | ARM64 | `MouseAnywhere-Linux-aarch64.tar.gz` |
+
+macOS 的两个构建任务分别上传单架构程序，打包任务用 `lipo` 合并后签名。挂载 DMG 后，脚本会再次检查两种架构、执行权限和签名。要在 Mac 上本地构建同样的通用包，运行以下命令。
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+cargo build --release --locked --target aarch64-apple-darwin
+cargo build --release --locked --target x86_64-apple-darwin
+sh scripts/package-macos.sh --universal \
+  target/aarch64-apple-darwin/release/mouse-anywhere \
+  target/x86_64-apple-darwin/release/mouse-anywhere
+```
 
 ### 更新版本
 

@@ -17,8 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(target_os = "linux")]
-pub(crate) mod linux;
+pub(crate) mod desktop;
 mod pairing;
 #[cfg(target_os = "macos")]
 mod permissions;
@@ -72,6 +71,8 @@ enum ManualMode {
 pub struct App {
     tray: Option<tray::Tray>,
     prefs: Preferences,
+    autostart: bool,
+    autostart_error: Option<String>,
     locale: Locale,
     saved: Option<Preferences>,
     positions: SharedPositions,
@@ -358,13 +359,7 @@ fn device_picker<'a>(
 }
 
 impl App {
-    #[cfg(not(target_os = "linux"))]
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        setup(&cc.egui_ctx);
-        Self::with_tray(tray::Tray::new(cc))
-    }
-
-    fn with_tray(tray: Result<tray::Tray, Box<dyn std::error::Error>>) -> Self {
+    fn new() -> Self {
         let loaded = settings::path().and_then(|path| {
             Preferences::load(&path)
                 .map(|prefs| (path, prefs))
@@ -390,8 +385,13 @@ impl App {
             prefs.ip = addresses.first().cloned().unwrap_or_default();
         }
         let store = KeyStore::new(path.as_deref());
+        let registered = crate::autostart::enabled();
+        // Missing or unreadable preferences must never start a default host.
+        let restore = matches!(registered, Ok(true)) && path.as_ref().is_some_and(|p| p.is_file());
         let mut app = Self {
-            tray: tray.map_err(|err| eprintln!("Tray: {err}")).ok(),
+            autostart: matches!(registered, Ok(true)),
+            autostart_error: registered.err().map(|e| e.to_string()),
+            tray: None,
             path,
             save_error,
             positions: std::sync::Arc::new(std::sync::Mutex::new(prefs.positions.clone())),
@@ -418,11 +418,14 @@ impl App {
             access: None,
         };
         app.save_settings();
+        if restore {
+            app.error = app.restore_session().err().unwrap_or_default();
+        }
         app
     }
     fn save_settings(&mut self) {
         self.last_save = Instant::now();
-        self.pair_storage_error = self.hub.sync(&mut self.prefs.pairs);
+        self.pair_storage_error = self.prefs.sync_connections(&self.hub, &self.code);
         self.key.save();
         self.code.save();
         let Some(path) = &self.path else { return };
@@ -451,9 +454,27 @@ impl App {
     }
     fn launch(&mut self, method: Method) {
         self.show_key = false;
-        self.error = self.start(method).err().unwrap_or_default();
+        self.error = self.start(method, false).err().unwrap_or_default();
     }
-    fn start(&mut self, method: Method) -> Result<(), Message> {
+    fn restore_session(&mut self) -> Result<(), Message> {
+        let Some(method) = self.prefs.startup_method(&self.hub)? else {
+            return Ok(());
+        };
+        if method == Method::Manual {
+            let credential = if self.prefs.host {
+                &self.key
+            } else {
+                self.manual = Some(ManualMode::Key);
+                &self.code
+            };
+            if let Some(error) = &credential.error {
+                return Err(error.clone());
+            }
+        }
+        self.start(method, true)
+    }
+
+    fn start(&mut self, method: Method, startup: bool) -> Result<(), Message> {
         self.session = None;
         #[cfg(target_os = "macos")]
         {
@@ -484,6 +505,7 @@ impl App {
         self.save_settings();
         self.session = Some(Session::launch(Config {
             method,
+            startup,
             hub: self.hub.clone(),
             edges: self.prefs.edges.clone(),
             device: self.prefs.device,
@@ -1292,6 +1314,53 @@ impl App {
             }
         });
         divider(ui);
+        let mut enabled = self.autostart;
+        if toggle(
+            ui,
+            &mut enabled,
+            lang.text("开机自启动", "Start at login"),
+            if self.prefs.host {
+                lang.text(
+                    "登录时在托盘运行。每次启动应用时，主控机自动开始共享。",
+                    "Start in the tray at login. Start sharing whenever the host launches.",
+                )
+            } else {
+                lang.text(
+                    "登录时在托盘运行。每次启动应用时，接收机自动连接上次的主控机。",
+                    "Start in the tray at login. Reconnect to the last host whenever the receiver launches.",
+                )
+            },
+        ) {
+            self.save_settings();
+            if !enabled || self.save_error.is_none() {
+                match crate::autostart::set(enabled) {
+                    Ok(()) => {
+                        self.autostart = enabled;
+                        self.autostart_error = None;
+                    }
+                    Err(e) => self.autostart_error = Some(e.to_string()),
+                }
+            }
+        }
+        if let Some(error) = &self.autostart_error {
+            ui.colored_label(
+                RED,
+                format!(
+                    "{} {error}",
+                    lang.text("无法访问系统启动项。", "Cannot access the login item.")
+                ),
+            );
+        }
+        if self.autostart && !self.prefs.host && self.prefs.last_host.is_none() {
+            note(
+                ui,
+                lang.text(
+                    "请先成功连接一次主控机，以便下次自动连接。",
+                    "Connect to a host once to enable automatic reconnection.",
+                ),
+            );
+        }
+        divider(ui);
         if self.tray.is_some() {
             toggle(
                 ui,
@@ -1386,6 +1455,7 @@ impl App {
             );
             if inline_action(ui, lang.text("忘记密钥", "Forget key")).clicked() {
                 self.code.change(None);
+                self.save_settings();
             }
         }
         self.credential_error(ui);
@@ -1636,14 +1706,6 @@ impl App {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-impl eframe::App for App {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        self.handle_tray(ctx);
-        self.render(ctx);
-    }
-}
-
 impl App {
     fn refresh_session(&mut self) -> (bool, View) {
         let running = self.session.as_ref().is_some_and(Session::running);
@@ -1671,13 +1733,6 @@ impl App {
         if !running && (refocused || (self.page == Page::Home && self.access.is_none())) {
             self.access = Some(crate::platform::access_report(self.prefs.host));
         }
-        #[cfg(not(target_os = "linux"))]
-        if self.background(ctx, running, &view) {
-            self.save_settings();
-            ctx.request_repaint_after(Duration::from_millis(500));
-            return;
-        }
-        #[cfg(target_os = "linux")]
         self.refresh_tray(running, &view, false);
         if self.page != Page::Home
             && self.hub.prompt().is_none()

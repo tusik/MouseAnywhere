@@ -1,8 +1,4 @@
 use super::{App, Locale, Message, Page, View, CURSOR_POINTS, INK, LIME};
-#[cfg(any(not(target_os = "linux"), test))]
-use super::{Context, ViewportCommand};
-#[cfg(not(target_os = "linux"))]
-use crossbeam_channel::Receiver;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -30,17 +26,12 @@ pub(super) enum Action {
 pub(super) struct Tray {
     menu: MenuHandle,
     labels: Option<(Locale, bool, Option<Message>)>,
-    #[cfg(not(target_os = "linux"))]
-    actions: Receiver<Action>,
-    #[cfg(not(target_os = "linux"))]
-    hidden: bool,
     offers: Vec<crate::wire::Id>,
 }
 
 impl Tray {
-    #[cfg(target_os = "linux")]
     pub(super) fn new(
-        send: impl Fn(Action) + Send + Sync + 'static,
+        send: impl Fn(Action) + Clone + Send + Sync + 'static,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         Ok(Self {
             menu: MenuHandle::new(send)?,
@@ -49,39 +40,15 @@ impl Tray {
         })
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn available(&self) -> bool {
-        !self.menu.closed()
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub(super) fn new(
-        cc: &eframe::CreationContext<'_>,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        #[cfg(windows)]
-        let window = {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            let RawWindowHandle::Win32(handle) = cc.window_handle()?.as_raw() else {
-                return Err("Expected a Win32 main window".into());
-            };
-            handle
-        };
-        let (tx, actions) = crossbeam_channel::unbounded();
-        let ctx = cc.egui_ctx.clone();
-        let send = move |action| {
-            if tx.send(action).is_ok() {
-                #[cfg(windows)]
-                native::wake_window(window, action);
-                ctx.request_repaint();
-            }
-        };
-        Ok(Self {
-            menu: MenuHandle::new(send)?,
-            actions,
-            labels: None,
-            hidden: false,
-            offers: Vec::new(),
-        })
+        #[cfg(target_os = "linux")]
+        {
+            !self.menu.closed()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
     }
 
     fn update_menu(&mut self, lang: Locale, host: bool, status: Option<&Message>) {
@@ -107,56 +74,9 @@ impl Tray {
             quit: lang.text("退出 MouseAnywhere", "Quit MouseAnywhere"),
         });
     }
-
-    #[cfg(not(target_os = "linux"))]
-    fn restore(&mut self, ctx: &Context) {
-        self.hidden = false;
-        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(ViewportCommand::Focus);
-    }
 }
 
 impl App {
-    #[cfg(not(target_os = "linux"))]
-    pub(super) fn handle_tray(&mut self, ctx: &Context) {
-        while let Some(tray) = &mut self.tray {
-            let Ok(action) = tray.actions.try_recv() else {
-                break;
-            };
-            match action {
-                Action::Show => tray.restore(ctx),
-                Action::Stop => self.stop(),
-                Action::Quit => {
-                    // Let eframe close normally and App::drop stop the workers and save settings.
-                    self.tray = None;
-                    if !ctx.input(|i| i.viewport().close_requested()) {
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
-                    }
-                    return;
-                }
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub(super) fn background(&mut self, ctx: &Context, running: bool, view: &View) -> bool {
-        let Some(tray) = &mut self.tray else {
-            return false;
-        };
-        if hide_on_close(ctx, self.prefs.close_to_tray) {
-            self.show_key = false;
-            tray.hidden = true;
-        }
-
-        let hidden = tray.hidden;
-        if self.refresh_tray(running, view, hidden) {
-            self.tray.as_mut().unwrap().restore(ctx);
-            return false;
-        }
-        hidden
-    }
-
     // Return true for new requests that need a window even while in the tray.
     pub(super) fn refresh_tray(&mut self, running: bool, view: &View, hidden: bool) -> bool {
         let Some(tray) = &mut self.tray else {
@@ -190,16 +110,6 @@ impl App {
         }
         false
     }
-}
-
-#[cfg(any(not(target_os = "linux"), test))]
-fn hide_on_close(ctx: &Context, enabled: bool) -> bool {
-    if !enabled || !ctx.input(|i| i.viewport().close_requested()) {
-        return false;
-    }
-    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-    true
 }
 
 const ICON_SIZE: u32 = 32;
@@ -252,7 +162,6 @@ fn icon_pixels(template: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::{RawInput, ViewportEvent, ViewportId};
 
     #[test]
     fn tray_logo_has_transparent_corners_and_a_dark_pointer_on_lime() {
@@ -292,24 +201,5 @@ mod tests {
             .unwrap()
             .iter()
             .any(|p| (1..255).contains(&p[3])));
-    }
-
-    #[test]
-    fn only_cancel_close_when_background_mode_is_enabled() {
-        for enabled in [true, false] {
-            let mut input = RawInput::default();
-            input
-                .viewports
-                .get_mut(&ViewportId::ROOT)
-                .unwrap()
-                .events
-                .push(ViewportEvent::Close);
-            let output = Context::default().run(input, |ctx| {
-                assert_eq!(hide_on_close(ctx, enabled), enabled);
-            });
-            let commands = &output.viewport_output[&ViewportId::ROOT].commands;
-            assert_eq!(commands.contains(&ViewportCommand::CancelClose), enabled);
-            assert_eq!(commands.contains(&ViewportCommand::Visible(false)), enabled);
-        }
     }
 }

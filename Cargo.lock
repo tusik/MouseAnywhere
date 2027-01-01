@@ -2017,7 +2017,7 @@ dependencies = [
 
 [[package]]
 name = "mouse-anywhere"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "arboard",
  "async-io",
@@ -2036,7 +2036,6 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "postcard",
  "rand 0.8.8",
- "raw-window-handle",
  "reis",
  "rfd",
  "rustix 1.1.6",

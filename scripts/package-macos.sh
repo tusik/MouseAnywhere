@@ -10,7 +10,16 @@ case "$release" in
     *-beta) build_version="${short_version}b1" ;;
     *-beta.*) build_version="${short_version}b${release##*.}" ;;
 esac
-cargo build --release --locked
+if [ "$#" -eq 0 ]; then
+    cargo build --release --locked
+elif [ "$#" -eq 3 ] && [ "$1" = --universal ]; then
+    lipo "$2" -verify_arch arm64
+    lipo "$3" -verify_arch x86_64
+    mkdir -p target/release
+else
+    echo "Usage: $0 [--universal ARM64_BINARY X86_64_BINARY]" >&2
+    exit 2
+fi
 app=target/release/MouseAnywhere.app
 dmg=target/release/MouseAnywhere-macOS.dmg
 tools=target/dmg-tools
@@ -32,7 +41,15 @@ for locale in en zh-Hans; do
     cp "scripts/$locale.lproj/InfoPlist.strings" "$target/"
     plutil -lint "$target/InfoPlist.strings"
 done
-cp target/release/mouse-anywhere "$app/Contents/MacOS/MouseAnywhere"
+binary="$app/Contents/MacOS/MouseAnywhere"
+if [ "$#" -eq 0 ]; then
+    cp target/release/mouse-anywhere "$binary"
+else
+    # Actions artifacts do not preserve the executable bit.
+    lipo -create "$2" "$3" -output "$work/MouseAnywhere"
+    lipo "$work/MouseAnywhere" -verify_arch arm64 x86_64
+    install -m 755 "$work/MouseAnywhere" "$binary"
+fi
 plist="$app/Contents/Info.plist"
 cp scripts/Info.plist "$plist"
 plutil -insert CFBundleShortVersionString -string "$short_version" "$plist"
@@ -54,7 +71,12 @@ hdiutil verify -quiet "$work/MouseAnywhere-macOS.dmg"
     hdiutil attach -quiet -readonly -nobrowse -mountpoint "$mount" "$work/MouseAnywhere-macOS.dmg"
     trap 'hdiutil detach -quiet "$mount"' EXIT
     test "$(readlink "$mount/Applications")" = /Applications
-    codesign --verify --strict "$mount/MouseAnywhere.app"
+    codesign --verify --strict --all-architectures "$mount/MouseAnywhere.app"
+    packaged="$mount/MouseAnywhere.app/Contents/MacOS/MouseAnywhere"
+    test -x "$packaged"
+    if [ "$#" -gt 0 ]; then
+        lipo "$packaged" -verify_arch arm64 x86_64
+    fi
 )
 mv "$work/MouseAnywhere-macOS.dmg" "$dmg"
 printf 'Created %s and %s (v%s)\n' "$app" "$dmg" "$version"

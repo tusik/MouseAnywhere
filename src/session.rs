@@ -3,6 +3,7 @@ use crate::wire::pairing::{Auth, Hub, Method};
 use crate::{
     clipboard::{Change, Clipboard, FileSync},
     desktop::Desktop,
+    discovery::Discovery,
     platform::{self, Injector},
     router::{Axis, Cell, Direction, EdgeRange, EdgeRules, Router, Shared, LOCAL},
     settings::SharedPositions,
@@ -30,6 +31,7 @@ pub struct Config {
     pub name: String,
     pub key: Key,
     pub method: Method,
+    pub startup: bool,
     pub hub: Hub,
     pub host: Option<SocketAddr>, // None starts a controller.
     pub options: Options,
@@ -161,19 +163,69 @@ impl Drop for Peer {
     }
 }
 
+// Retry only the initial TCP connection while the network and host come up.
+// Permission prompts, authentication failures and disconnects never restart a session.
+fn connect_host(
+    addr: SocketAddr,
+    auth: &Auth,
+    device: DeviceId,
+    retry_for: Duration,
+) -> Option<TcpStream> {
+    let start = Instant::now();
+    let mut discovery = None;
+    let mut target = addr;
+    loop {
+        if auth.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut timeout = Duration::from_secs(4);
+        if !retry_for.is_zero() {
+            timeout = timeout.min(retry_for.checked_sub(start.elapsed())?);
+        }
+        if let Ok(socket) = TcpStream::connect_timeout(&target, timeout) {
+            return Some(socket);
+        }
+        let pause = Duration::from_secs(3);
+        if retry_for.saturating_sub(start.elapsed()) <= pause || auth.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        if matches!(auth.method, Method::Resume(_)) && discovery.is_none() {
+            discovery = Discovery::new(None).ok();
+        }
+        thread::sleep(pause);
+        if let Method::Resume(ticket) = auth.method {
+            let (expected, _) = auth.hub.resume_target(ticket)?;
+            if let Some(browser) = &mut discovery {
+                browser.refresh(device);
+                target = browser
+                    .hosts()
+                    .find(|host| host.device == expected)
+                    .map_or(addr, |host| SocketAddr::new(host.ip.into(), addr.port()));
+            }
+        }
+    }
+}
+
 fn dial(addr: SocketAddr, config: &Config, desktop: Desktop, tx: Sender<Event>, auth: Auth) {
     let (name, device) = (config.name.clone(), config.device);
+    let retry_for = if config.startup {
+        Duration::from_secs(120)
+    } else {
+        Duration::ZERO
+    };
     let error = match auth.method {
         Method::Manual => Message::PairFailed,
         Method::Resume(_) => Message::ResumeFailed,
         Method::Pair(_) => Message::PairCancelled,
     };
     thread::spawn(move || {
-        let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_secs(4)) else {
+        let Some(s) = connect_host(addr, &auth, device, retry_for) else {
             let _ = tx.send(Event::Failed(Message::ConnectFailed));
             return;
         };
-        if wire::connect(s, auth, name, desktop, device, tx.clone()).is_err() {
+        if !auth.stop.load(Ordering::Acquire)
+            && wire::connect(s, auth, name, desktop, device, tx.clone()).is_err()
+        {
             let _ = tx.send(Event::Failed(error));
         }
     });
@@ -721,6 +773,30 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_can_wait_for_a_late_host_but_never_dials_after_stop() {
+        let auth = Auth {
+            host: false,
+            manual: [1; 32],
+            method: Method::Manual,
+            hub: Hub::default(),
+            stop: Default::default(),
+        };
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        drop(socket);
+        assert!(connect_host(addr, &auth, [2; 16], Duration::ZERO).is_none());
+        let server = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            TcpListener::bind(addr).unwrap()
+        });
+        let connection = connect_host(addr, &auth, [2; 16], Duration::from_secs(10));
+        let _listener = server.join().unwrap();
+        assert!(connection.is_some());
+        auth.stop.store(true, Ordering::Release);
+        assert!(connect_host(addr, &auth, [2; 16], Duration::from_secs(10)).is_none());
+    }
+
     fn controller() -> Runtime {
         let size = wire::Screen { w: 800, h: 600 };
         Runtime {

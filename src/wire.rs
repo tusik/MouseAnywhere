@@ -368,7 +368,7 @@ pub fn connect(
     let (fast, input) = bounded(512);
     let (normal, data) = bounded(16);
     let closed = Arc::new(AtomicBool::new(false));
-    verified.activate(&auth, device, &name, &closed)?;
+    verified.activate(&auth, device, &name, &closed, stream.peer_addr()?.ip())?;
     let link = Link {
         platform,
         layout_sync,
@@ -490,13 +490,15 @@ mod tests {
                 a,
             )
         });
+        let hub = pairing::Hub::default();
+        let receiver_hub = hub.clone();
         let receiver = thread::spawn(move || {
             connect(
                 TcpStream::connect(addr).unwrap(),
                 Auth {
                     host: false,
                     manual: [7; 32],
-                    hub: Default::default(),
+                    hub: receiver_hub,
                     method: Default::default(),
                     stop: Default::default(),
                 },
@@ -527,6 +529,10 @@ mod tests {
         let Event::Joined(_, _, _, rx, _) = next(&client) else {
             panic!()
         };
+        assert_eq!(
+            hub.take_connected_host(),
+            Some(pairing::LastHost::Manual(std::net::Ipv4Addr::LOCALHOST))
+        );
         assert_eq!(name, "客机");
         assert_eq!(remote.size, size);
         assert_eq!(remote.monitors.len(), 2);

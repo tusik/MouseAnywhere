@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod clipboard;
 mod desktop;
 mod discovery;
@@ -18,7 +19,6 @@ fn version_label() -> String {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // eframe otherwise replaces the Dock and taskbar icon with its own at startup.
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/MouseAnywhere.png"))
         .expect("invalid bundled MouseAnywhere icon");
     let viewport = eframe::egui::ViewportBuilder::default()
@@ -26,16 +26,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_title(format!("MouseAnywhere {}", version_label()))
         .with_inner_size([958.0, 406.0])
         .with_min_inner_size([856.0, 380.0]);
-    #[cfg(target_os = "linux")]
-    ui::linux::run(viewport)?;
-    #[cfg(not(target_os = "linux"))]
-    eframe::run_native(
-        "MouseAnywhere",
-        eframe::NativeOptions {
-            viewport,
-            ..Default::default()
-        },
-        Box::new(|cc| Ok(Box::new(ui::App::new(cc)))),
-    )?;
-    Ok(())
+    ui::desktop::run(viewport, autostart::launched_at_login())
 }

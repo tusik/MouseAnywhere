@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    net::{IpAddr, TcpStream},
+    net::{IpAddr, Ipv4Addr, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, Weak,
@@ -29,6 +29,15 @@ pub enum Method {
     Manual,
     Pair(Option<DeviceId>),
     Resume(DeviceId),
+}
+
+// A receiver only remembers a host after authentication. Never infer it
+// from the editable address field or the order of the paired computers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LastHost {
+    Manual(Ipv4Addr),
+    Paired(DeviceId), // ticket
 }
 
 // Only this public metadata goes into settings.json. The ticket selects a key,
@@ -71,6 +80,7 @@ struct State {
     prompt: Option<Prompt>,
     peers: HashMap<DeviceId, Trusted>,
     dirty: bool,
+    connected_host: Option<LastHost>,
     store: KeyStore,
     pending_removals: Vec<Slot>,
 }
@@ -120,6 +130,19 @@ impl Hub {
             }
         }
         !pending_removals.is_empty() || peers.values().any(|p| p.pending_write)
+    }
+
+    pub fn take_connected_host(&self) -> Option<LastHost> {
+        self.0.lock().unwrap().connected_host.take()
+    }
+
+    pub fn resume_target(&self, ticket: DeviceId) -> Option<(DeviceId, Ipv4Addr)> {
+        let state = self.0.lock().unwrap();
+        let peer = state.peers.get(&ticket)?;
+        let IpAddr::V4(ip) = peer.record.ip else {
+            return None;
+        };
+        (peer.key.is_some() && !peer.record.local_host).then_some((peer.record.device, ip))
     }
 
     pub fn can_resume(&self, ticket: DeviceId) -> bool {
@@ -202,9 +225,13 @@ impl Verified {
         device: Option<DeviceId>,
         name: &str,
         closed: &Arc<AtomicBool>,
+        ip: IpAddr,
     ) -> Result<()> {
+        if auth.stop.load(Ordering::Acquire) {
+            return Err("stopped".into());
+        }
         if let Some((mut record, key, new)) = self.peer {
-            if Some(record.device) != device || auth.stop.load(Ordering::Acquire) {
+            if Some(record.device) != device {
                 return Err("different peer".into());
             }
             record.name = name.to_owned();
@@ -237,6 +264,9 @@ impl Verified {
                 peer.pending_write
             };
             state.dirty = true;
+            if !auth.host {
+                state.connected_host = Some(LastHost::Paired(record.ticket));
+            }
             state.peers.insert(
                 record.ticket,
                 Trusted {
@@ -246,6 +276,10 @@ impl Verified {
                     connection: Arc::downgrade(closed),
                 },
             );
+        } else if !auth.host {
+            if let IpAddr::V4(ip) = ip {
+                auth.hub.0.lock().unwrap().connected_host = Some(LastHost::Manual(ip));
+            }
         }
         Ok(())
     }
@@ -707,6 +741,8 @@ mod tests {
         assert!(!a.sync(&mut records));
         let ticket = records[0].ticket;
         assert!(a.online(ticket) && b.online(ticket));
+        assert_eq!(a.take_connected_host(), None);
+        assert_eq!(b.take_connected_host(), Some(LastHost::Paired(ticket)));
         let key = a.0.lock().unwrap().peers[&ticket].key.unwrap();
         assert!(!serde_json::to_string(&records)
             .unwrap()
@@ -722,6 +758,7 @@ mod tests {
         joined(&host);
         joined(&client);
         assert!(a.prompt().is_none() && b.prompt().is_none());
+        assert_eq!(b.take_connected_host(), Some(LastHost::Paired(ticket)));
         a.disconnect(ticket, true);
         assert!(host.task.join().unwrap() && client.task.join().unwrap());
         assert_eq!(server.read(records[0].slot()).unwrap(), None);
@@ -733,6 +770,7 @@ mod tests {
         assert!(records.is_empty());
         let (host, client) = session(&a, &b, Method::Resume(ticket), 2);
         assert!(!host.task.join().unwrap() && !client.task.join().unwrap());
+        assert_eq!(b.take_connected_host(), None);
     }
 
     #[test]

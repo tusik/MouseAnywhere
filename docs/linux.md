@@ -13,14 +13,14 @@
 
 ## 启动
 
-下载 [Linux x86_64 压缩包](https://github.com/tusik/MouseAnywhere/releases/latest/download/MouseAnywhere-Linux-x86_64.tar.gz)，在下载目录打开终端，以当前桌面用户的身份运行以下命令。
+先运行 `uname -m` 查看架构。在 [Releases](https://github.com/tusik/MouseAnywhere/releases) 中，`x86_64` 选择 `MouseAnywhere-Linux-x86_64.tar.gz`，`aarch64` 选择 `MouseAnywhere-Linux-aarch64.tar.gz`。旧版本可能只提供 x86_64 包。在下载目录打开终端，以当前桌面用户的身份运行以下命令。
 
 ```sh
-tar -xzf MouseAnywhere-Linux-x86_64.tar.gz
+tar -xzf "MouseAnywhere-Linux-$(uname -m).tar.gz"
 ./mouse-anywhere
 ```
 
-发布包在 Ubuntu 24.04 x86_64 上构建。若缺少运行库或中文字体，可在 Ubuntu 上安装以下依赖。
+两个架构的发布包都在对应架构的 Ubuntu 24.04 上构建。若缺少运行库或中文字体，可在 Ubuntu 上安装以下依赖。
 
 ```sh
 sudo apt install libx11-6 libxcursor1 libxi6 libxrandr2 libxkbcommon-x11-0 libgl1 libgl1-mesa-dri fonts-noto-cjk

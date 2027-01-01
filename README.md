@@ -3,9 +3,9 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/tusik/MouseAnywhere/releases/latest/download/mouse-anywhere.exe"><strong>下载 Windows 版</strong></a>　·　
+  <a href="https://github.com/tusik/MouseAnywhere/releases/latest/download/mouse-anywhere.exe"><strong>下载 Windows x64 版</strong></a>　·　
   <a href="https://github.com/tusik/MouseAnywhere/releases/latest/download/MouseAnywhere-macOS.dmg"><strong>下载 macOS 版</strong></a>　·　
-  <a href="https://github.com/tusik/MouseAnywhere/releases/latest/download/MouseAnywhere-Linux-x86_64.tar.gz"><strong>下载 Linux 版</strong></a>　·　
+  <a href="https://github.com/tusik/MouseAnywhere/releases/latest/download/MouseAnywhere-Linux-x86_64.tar.gz"><strong>下载 Linux x86_64 版</strong></a>　·　
   <a href="https://github.com/tusik/MouseAnywhere/releases">所有版本</a>
 </p>
 
@@ -29,15 +29,15 @@
 
 请在主控机和接收机上都安装[最新正式版](https://github.com/tusik/MouseAnywhere/releases/latest)。连接后，接收机会同步显示主控机上的屏幕排列、穿屏边缘和当前控制的屏幕。
 
-[v0.2.2](docs/releases/v0.2.2.md) 新增 Linux x86_64 下载包，并修复 Windows 和 macOS 上高低错落的多块显示器提前触发穿屏的问题。
+[v0.2.3](docs/releases/v0.2.3.md) 新增[开机自启动](docs/usage.md#开机自启动)和自动重连。Windows 和 Linux 新增 ARM64 下载包，macOS 通用包支持 Apple Silicon 和 Intel。
 
 从 [v0.2.1](docs/releases/v0.2.1.md) 起，关闭窗口后默认[在后台运行](docs/usage.md#后台运行)。接收机保持连接时，鼠标穿屏切入会自动请求亮屏。
 
 从首个 Beta 升级后，请在接收机点击 **重新配对**，核对两端的六位验证码。使用密钥连接时，请重新复制主控机的密钥。[了解密钥存储变化](docs/usage.md#设置和密钥保存在哪里)
 
-- **Windows**　直接运行 `mouse-anywhere.exe`。如果防火墙弹出提示，只允许可信的专用网络。
-- **macOS**　打开 `MouseAnywhere-macOS.dmg`，将左侧的 MouseAnywhere 拖到右侧的「应用程序」文件夹。复制完成后推出镜像，从「应用程序」启动。旧版本提供 ZIP，解压后同样将应用拖到「应用程序」。
-- **Linux x86_64**　在下载目录运行 `tar -xzf MouseAnywhere-Linux-x86_64.tar.gz`，再运行 `./mouse-anywhere`。支持 X11 和具备相应桌面门户的 Wayland，详见 [Linux 桌面使用说明](docs/linux.md)。
+- **Windows**　x64 电脑直接运行 `mouse-anywhere.exe`，ARM64 电脑下载并运行 [`mouse-anywhere-arm64.exe`](https://github.com/tusik/MouseAnywhere/releases/latest/download/mouse-anywhere-arm64.exe)。如果防火墙弹出提示，只允许可信的专用网络。
+- **macOS**　Apple Silicon 和 Intel Mac 共用通用版 `MouseAnywhere-macOS.dmg`。打开镜像，将左侧的 MouseAnywhere 拖到右侧的「应用程序」文件夹。复制完成后推出镜像，从「应用程序」启动。旧版本提供 ZIP，解压后同样将应用拖到「应用程序」。
+- **Linux x86_64 和 ARM64**　根据 `uname -m` 的输出下载 [x86_64](https://github.com/tusik/MouseAnywhere/releases/latest/download/MouseAnywhere-Linux-x86_64.tar.gz) 或 [aarch64](https://github.com/tusik/MouseAnywhere/releases/latest/download/MouseAnywhere-Linux-aarch64.tar.gz) 压缩包。在下载目录运行 `tar -xzf "MouseAnywhere-Linux-$(uname -m).tar.gz"`，再运行 `./mouse-anywhere`。支持 X11 和具备相应桌面门户的 Wayland，详见 [Linux 桌面使用说明](docs/linux.md)。
 
 首次在 Mac 上使用时，先在主页选择角色。若右上角出现 **设置权限**，点击进入。接收机只需开启 **键鼠控制**，主控机还会检查 **输入监控**。点击 **去开启** 可进入对应的系统设置，返回应用时会自动复查。[查看 macOS 授权步骤](docs/usage.md#首次运行需要哪些权限)。当前发布包使用临时签名，未经 Apple 公证。
 
@@ -74,6 +74,7 @@
 
 | 想做什么 | 怎么操作 |
 | --- | --- |
+| 开机后自动连接 | 在两台电脑的 **设置 → 通用** 中打开 [开机自启动](docs/usage.md#开机自启动)。登录后在托盘运行，主控机自动共享，接收机连接上次的主控机。 |
 | 管理已配对设备 | 在 **设置 → 设备管理** 中断开或移除设备，也可在主控机上关闭发现。 |
 | 切换界面语言 | 在右上角的 **设置 → 通用** 中选择 **跟随系统**、**简体中文** 或 **English**。默认跟随系统，中文系统显示简体中文，其他系统显示英文。手动选择后会自动保存。 |
 | 切到左边或右边的电脑 | 按 <kbd>F8</kbd> 向左，按 <kbd>F9</kbd> 向右。部分键盘需要同时按住 <kbd>Fn</kbd>。 |

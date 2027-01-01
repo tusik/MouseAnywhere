@@ -1,5 +1,8 @@
 //! Keep the desktop event loop and session alive independently of the window.
-//! Wayland cannot hide or unminimize a toplevel through winit.
+//! Login launches can then run entirely in the tray until a window is needed.
+mod instance;
+#[cfg(target_os = "macos")]
+mod reopen;
 use super::{
     setup,
     tray::{Action, Tray},
@@ -18,6 +21,7 @@ use glutin::{
     surface::{Surface, WindowSurface},
 };
 use glutin_winit::{DisplayBuilder, GlWindow};
+use instance::Instance;
 use std::{
     error::Error,
     ffi::CString,
@@ -27,11 +31,13 @@ use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-    platform::{
-        startup_notify::WindowAttributesExtStartupNotify, wayland::ActiveEventLoopExtWayland,
-    },
     raw_window_handle::HasWindowHandle,
     window::{ActivationToken, Window, WindowId},
+};
+
+#[cfg(target_os = "linux")]
+use winit::platform::{
+    startup_notify::WindowAttributesExtStartupNotify, wayland::ActiveEventLoopExtWayland,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -42,15 +48,40 @@ enum Event {
     Repaint(Instant),
 }
 
-pub(crate) fn run(viewport: ViewportBuilder) -> Result<()> {
-    let events = EventLoop::<Event>::with_user_event().build()?;
-    let mut desktop = Desktop::new(&events, viewport);
+pub(crate) fn run(viewport: ViewportBuilder, login: bool) -> Result<()> {
+    let instance = if let Ok(path) = crate::settings::path() {
+        match Instance::acquire(path.parent().unwrap(), login) {
+            Ok(None) => return Ok(()),
+            Ok(owner) => owner,
+            Err(e) => {
+                eprintln!("Cannot check running instance: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut builder = EventLoop::<Event>::with_user_event();
+    #[cfg(target_os = "macos")]
+    if login {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        builder
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_activate_ignoring_other_apps(false);
+    }
+    let events = builder.build()?;
+    let mut desktop = Desktop::new(&events, viewport, login);
+    desktop.instance = instance;
     events.run_app(&mut desktop)?;
     desktop.error.map_or(Ok(()), Err)
 }
 
 struct Desktop {
     app: App,
+    initial_login: Option<bool>,
+    instance: Option<Instance>,
+    #[cfg(target_os = "macos")]
+    reopen: Option<objc2::rc::Retained<reopen::Reopen>>,
     viewport: ViewportBuilder,
     proxy: EventLoopProxy<Event>,
     window: Option<MainWindow>,
@@ -60,14 +91,13 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn new(events: &EventLoop<Event>, viewport: ViewportBuilder) -> Self {
-        let proxy = events.create_proxy();
-        let tray = Tray::new(move |action| {
-            let token = ksni::current_xdg_activation_token().map(ActivationToken::from_raw);
-            let _ = proxy.send_event(Event::Tray(action, token));
-        });
+    fn new(events: &EventLoop<Event>, viewport: ViewportBuilder, login: bool) -> Self {
         Self {
-            app: App::with_tray(tray),
+            app: App::new(),
+            initial_login: Some(login),
+            instance: None,
+            #[cfg(target_os = "macos")]
+            reopen: None,
             viewport: viewport.with_app_id("MouseAnywhere"),
             proxy: events.create_proxy(),
             window: None,
@@ -78,8 +108,24 @@ impl Desktop {
     }
 
     fn show(&mut self, events: &ActiveEventLoop, token: Option<ActivationToken>) {
+        #[cfg(target_os = "macos")]
+        {
+            use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+            let app = NSApplication::sharedApplication(objc2::MainThreadMarker::new().unwrap());
+            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+            if objc2::available!(macos = 14.0) {
+                app.activate();
+            } else {
+                #[allow(deprecated)]
+                app.activateIgnoringOtherApps(true);
+            }
+        }
         if let Some(main) = &self.window {
-            if !events.is_wayland() {
+            #[cfg(target_os = "linux")]
+            let wayland = events.is_wayland();
+            #[cfg(not(target_os = "linux"))]
+            let wayland = false;
+            if !wayland {
                 main.window.set_minimized(false);
                 main.window.focus_window();
                 return;
@@ -124,6 +170,9 @@ impl Desktop {
     }
 
     fn check_background(&mut self, events: &ActiveEventLoop) {
+        if self.instance.as_ref().is_some_and(Instance::take_request) {
+            self.show(events, None);
+        }
         if self.app.tray.as_ref().is_some_and(|tray| !tray.available()) {
             self.app.tray = None;
             if self.window.is_none() {
@@ -141,7 +190,27 @@ impl Desktop {
 
 impl ApplicationHandler<Event> for Desktop {
     fn resumed(&mut self, events: &ActiveEventLoop) {
-        self.show(events, None);
+        let Some(login) = self.initial_login.take() else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            self.reopen = Some(reopen::install(self.proxy.clone()));
+        }
+        // macOS requires creating the status item after the event loop starts.
+        let proxy = self.proxy.clone();
+        self.app.tray = Tray::new(move |action| {
+            #[cfg(target_os = "linux")]
+            let token = ksni::current_xdg_activation_token().map(ActivationToken::from_raw);
+            #[cfg(not(target_os = "linux"))]
+            let token = None;
+            let _ = proxy.send_event(Event::Tray(action, token));
+        })
+        .map_err(|err| eprintln!("Tray: {err}"))
+        .ok();
+        if !login || !self.app.tray.as_ref().is_some_and(Tray::available) {
+            self.show(events, None);
+        }
     }
 
     fn user_event(&mut self, events: &ActiveEventLoop, event: Event) {
@@ -232,14 +301,18 @@ impl MainWindow {
         proxy: EventLoopProxy<Event>,
         token: Option<ActivationToken>,
     ) -> Result<Self> {
-        let mut attrs = egui_winit::create_winit_window_attributes(
+        let attrs = egui_winit::create_winit_window_attributes(
             &Context::default(),
             events,
             viewport.clone(),
         );
-        if let Some(token) = token {
-            attrs = attrs.with_activation_token(token);
-        }
+        #[cfg(target_os = "linux")]
+        let attrs = match token {
+            Some(token) => attrs.with_activation_token(token),
+            None => attrs,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = token;
         let (window, config) = DisplayBuilder::new()
             .with_window_attributes(Some(attrs))
             .build(
@@ -303,5 +376,5 @@ impl Drop for MainWindow {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;

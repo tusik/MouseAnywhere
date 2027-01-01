@@ -3,7 +3,10 @@ use crate::{
     keystore::{KeyStore, Slot},
     router::{Cell, EdgeRules},
     session::Options,
-    wire::{DeviceId, Key},
+    wire::{
+        pairing::{Hub, LastHost, Method},
+        DeviceId, Key,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,6 +33,7 @@ pub struct Preferences {
     pub name: String,
     pub ip: String,
     pub addr: String,
+    pub last_host: Option<LastHost>,
     pub options: Options,
     pub positions: Positions,
     pub edges: EdgeRules,
@@ -63,6 +67,7 @@ impl Default for Preferences {
             name: name.chars().take(24).collect(),
             ip: String::new(),
             addr: String::new(),
+            last_host: None,
             options: Options::default(),
             positions: Positions::new(),
             edges: EdgeRules::default(),
@@ -75,12 +80,18 @@ impl Default for Preferences {
     }
 }
 
-pub fn path() -> Result<PathBuf, Message> {
-    #[cfg(target_os = "linux")]
-    let root = env::var_os("XDG_CONFIG_HOME")
+#[cfg(target_os = "linux")]
+pub fn config_dir() -> Option<PathBuf> {
+    env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .filter(|p| p.is_absolute())
+}
+
+pub fn path() -> Result<PathBuf, Message> {
+    #[cfg(target_os = "linux")]
+    let root = config_dir();
     #[cfg(windows)]
     let root = env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(target_os = "macos")]
@@ -111,6 +122,56 @@ impl Preferences {
                 && occupied.insert(*cell)
         });
         Ok(prefs)
+    }
+
+    pub fn sync_connections(&mut self, hub: &Hub, code: &Credential) -> bool {
+        let connected = hub.take_connected_host();
+        let storage_error = hub.sync(&mut self.pairs);
+        if let Some(target) = connected {
+            self.last_host = Some(target);
+        }
+        match self.last_host {
+            Some(LastHost::Paired(ticket)) => {
+                if let Some(peer) = self
+                    .pairs
+                    .iter()
+                    .find(|r| !r.local_host && r.ticket == ticket)
+                {
+                    if connected.is_some() {
+                        self.addr = peer.ip.to_string();
+                    }
+                } else {
+                    self.last_host = None;
+                }
+            }
+            Some(LastHost::Manual(_)) => {
+                // Never reuse an old address with a different manual key.
+                let changed = parse_key(&code.value).is_some_and(|key| Some(key) != code.saved);
+                if changed
+                    || (code.value.trim().is_empty() && code.error != Some(Message::CredentialRead))
+                {
+                    self.last_host = None;
+                }
+            }
+            None => {}
+        }
+        storage_error
+    }
+
+    pub fn startup_method(&mut self, hub: &Hub) -> Result<Option<Method>, Message> {
+        if self.host {
+            return Ok(Some(Method::Manual));
+        }
+        let (method, ip) = match self.last_host {
+            Some(LastHost::Paired(ticket)) => {
+                let (_, ip) = hub.resume_target(ticket).ok_or(Message::ResumeFailed)?;
+                (Method::Resume(ticket), ip)
+            }
+            Some(LastHost::Manual(ip)) => (Method::Manual, ip),
+            None => return Ok(None),
+        };
+        self.addr = ip.to_string();
+        Ok(Some(method))
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -211,6 +272,7 @@ mod tests {
         prefs.name = "工作电脑".into();
         prefs.ip = "192.168.1.11".into();
         prefs.addr = "192.168.1.5".into();
+        prefs.last_host = Some(LastHost::Paired([17; 16]));
         prefs.options = Options {
             edge: false,
             default_side: crate::router::Direction::Up,
@@ -263,12 +325,81 @@ mod tests {
         let prefs = Preferences::load(&path).unwrap();
         assert_eq!(prefs.language, Language::System);
         assert!(prefs.close_to_tray);
+        assert!(prefs.last_host.is_none());
         assert!(prefs.options == Options::default());
         assert_eq!(prefs.positions.len(), 1);
         assert_eq!(prefs.positions["a"], (1, 0));
         fs::write(&path, "{").unwrap();
         assert!(Preferences::load(&path).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+    }
+
+    #[test]
+    fn startup_uses_the_selected_role_and_only_the_last_verified_host() {
+        use crate::wire::pairing::Record;
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyStore::new(Some(&dir.path().join("settings.json")));
+        let code = Credential::load(&store, Slot::Receiver);
+        let mut prefs = Preferences {
+            addr: "10.0.0.99".into(),
+            ..Preferences::default()
+        };
+        for id in [1, 2] {
+            let record = Record {
+                device: [id; 16],
+                ticket: [id + 10; 16],
+                ip: format!("10.0.0.{id}").parse().unwrap(),
+                name: format!("host {id}"),
+                local_host: false,
+            };
+            store
+                .write(Slot::Pair(record.device, record.ticket), &[id; 32])
+                .unwrap();
+            prefs.pairs.push(record);
+        }
+        let hub = Hub::load(&store, &prefs.pairs);
+        let ticket = prefs.pairs[1].ticket;
+        prefs.last_host = Some(LastHost::Paired(ticket));
+        assert!(prefs.startup_method(&hub) == Ok(Some(Method::Manual)));
+        prefs.host = false;
+        assert!(prefs.startup_method(&hub) == Ok(Some(Method::Resume(ticket))));
+        assert_eq!(prefs.addr, "10.0.0.2");
+        // Missing credentials must not cause a new prompt or a fallback to another host.
+        let no_keys = Hub::load(&KeyStore::default(), &prefs.pairs);
+        assert!(prefs.startup_method(&no_keys) == Err(Message::ResumeFailed));
+        hub.disconnect(ticket, true);
+        assert!(!prefs.sync_connections(&hub, &code));
+        assert_eq!(prefs.last_host, None);
+        assert!(prefs.startup_method(&hub) == Ok(None));
+    }
+
+    #[test]
+    fn manual_reconnect_ignores_unverified_edits_and_stops_when_the_key_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = KeyStore::new(Some(&path));
+        let mut code = Credential::load(&store, Slot::Receiver);
+        code.change(Some([1; 32]));
+        let hub = Hub::default();
+        let last = LastHost::Manual("10.0.0.1".parse().unwrap());
+        let mut prefs = Preferences {
+            host: false,
+            addr: "10.0.0.99".into(),
+            last_host: Some(last),
+            ..Preferences::default()
+        };
+        prefs.sync_connections(&hub, &code);
+        prefs.save(&path).unwrap();
+        let mut prefs = Preferences::load(&path).unwrap();
+        assert!(prefs.startup_method(&hub) == Ok(Some(Method::Manual)));
+        assert_eq!(prefs.addr, "10.0.0.1");
+        code.value = hex::encode([2; 32]);
+        prefs.sync_connections(&hub, &code);
+        assert!(prefs.startup_method(&hub) == Ok(None));
+        prefs.last_host = Some(last);
+        code.change(None);
+        prefs.sync_connections(&hub, &code);
+        assert!(prefs.startup_method(&hub) == Ok(None));
     }
 
     #[test]
